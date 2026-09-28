@@ -83,7 +83,7 @@ func reuseWDA(cfg *RunConfig) bool {
 // its WDA port is bound, and not by a WDA an earlier --reuse-wda run kept
 // that no run holds now, which this run reuses or stops.
 func wdaPortBusy(udid string) bool {
-	return isPortInUse(wdadriver.PortFromUDID(udid)) && !wdadriver.KeptIdle(udid)
+	return !wdadriver.ExternalForward() && isPortInUse(wdadriver.PortFromUDID(udid)) && !wdadriver.KeptIdle(udid)
 }
 
 // getIOSDeviceInfoFn is getIOSDeviceInfo, as a variable so tests can run
@@ -154,7 +154,7 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	// Check if device port is already in use (another instance using this device).
 	// A --wda-url on this device's own port binds it on purpose, and a WDA
 	// kept for --reuse-wda is checked once it is known not to be reused.
-	if !reuse && !urlIsLocalPort(wdaURL(cfg), port) && isPortInUse(port) {
+	if !reuse && !wdadriver.ExternalForward() && !urlIsLocalPort(wdaURL(cfg), port) && isPortInUse(port) {
 		return nil, nil, fmt.Errorf("device %s is in use (port %d already bound)\n"+
 			"Another maestro-runner instance may be using this device.\n"+
 			"Hint: Wait for it to finish or use a different device with --device <UDID>", udid, port)
