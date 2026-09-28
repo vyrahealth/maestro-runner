@@ -677,6 +677,8 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 //     typed with characters missing, wherever they went missing, is retyped.
 //     A max length that cuts the text short looks the same, and gets one
 //     retype that leaves the same value and a warning in the step's message.
+//     With MAESTRO_STRICT_TYPING set a gained character is retyped too: a real
+//     iPhone's keyboard sometimes adds one.
 func (d *Driver) focusedReadBack(focusedID, text, before string, retype bool) string {
 	if focusedID == "" || strings.ContainsAny(text, "\n\t") {
 		return ""
@@ -685,7 +687,7 @@ func (d *Driver) focusedReadBack(focusedID, text, before string, retype bool) st
 		return ""
 	}
 	after, err := d.client.ElementText(focusedID)
-	if err != nil || !onlyDropped(text, before, after) {
+	if err != nil || (!onlyDropped(text, before, after) && !core.StrictTyping()) {
 		return ""
 	}
 	read := false

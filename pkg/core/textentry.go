@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -162,13 +163,15 @@ func (f funcTextField) Clear() error          { return f.clear() }
 // assertion that follows will describe the real problem better than a driver
 // can. With retype false (`inputText` with `retype: false`) a short field is
 // only noted: a field that cuts what it is given reads back short too, and
-// typing into it again changes what the app holds.
+// typing into it again changes what the app holds. With MAESTRO_STRICT_TYPING
+// set, each read-back, the retype's included, waits for the field to hold
+// still first (readBack).
 func ConfirmTypedText(field TextField, typed, before string, retype bool, warn func(format string, args ...interface{})) string {
 	if field == nil {
 		return ""
 	}
 
-	after, err := field.Text()
+	after, err := readBack(field)
 	verdict := VerifyTypedText(typed, before, after, err == nil)
 	if !worthRetyping(verdict) {
 		return ""
@@ -197,7 +200,7 @@ func ConfirmTypedText(field TextField, typed, before string, retype bool, warn f
 		return " (warning: characters were dropped and retyping failed)"
 	}
 
-	retyped, retypedErr := field.Text()
+	retyped, retypedErr := readBack(field)
 	again := VerifyTypedText(typed, before, retyped, retypedErr == nil)
 	if again == TextEntryDropped {
 		return " (warning: characters are still missing after retyping)"
@@ -226,8 +229,45 @@ func worthRetyping(v TextEntryVerdict) bool {
 	case TextEntryDropped:
 		return true
 	case TextEntryTransformed:
-		return os.Getenv("MAESTRO_STRICT_TYPING") != ""
+		return StrictTyping()
 	default:
 		return false
 	}
+}
+
+// StrictTyping reports whether MAESTRO_STRICT_TYPING is set.
+func StrictTyping() bool {
+	return os.Getenv("MAESTRO_STRICT_TYPING") != ""
+}
+
+// A strict read-back waits typedReadWait between reads of the field, and gives
+// up waiting for two to agree after about typedReadLimit. Variables so tests
+// can shorten them.
+var (
+	typedReadWait  = 500 * time.Millisecond
+	typedReadLimit = 1500 * time.Millisecond
+)
+
+// readBack reads the field back after typing. With MAESTRO_STRICT_TYPING set
+// it waits and reads again until two reads in a row agree, for about
+// typedReadLimit, and returns the last: on a real iPhone a typed email read
+// back as typed, and the keyboard added an "@" about a second later, so the
+// check passed and the flow failed further on, on the wrong value. A field
+// still changing at the limit is judged on its last read. Unset, it is one
+// read.
+func readBack(field TextField) (string, error) {
+	text, err := field.Text()
+	if !StrictTyping() {
+		return text, err
+	}
+	start := time.Now()
+	for time.Since(start) < typedReadLimit {
+		time.Sleep(typedReadWait)
+		next, nextErr := field.Text()
+		if err == nil && nextErr == nil && next == text {
+			return next, nil
+		}
+		text, err = next, nextErr
+	}
+	return text, err
 }
