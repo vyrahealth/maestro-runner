@@ -190,10 +190,18 @@ func (c *Client) CreateSession(bundleID string, alertAction string) error {
 	// one-digit field put the cursor before the digit about half the time,
 	// and nothing was erased. Sent either way, since WebDriverAgent keeps it
 	// process-wide.
-	_ = c.UpdateSettings(map[string]interface{}{
+	settings := map[string]interface{}{
 		"snapshotMaxDepth":     wdaSnapshotMaxDepth(),
 		"useClearTextShortcut": !c.typedClear,
-	})
+	}
+	if app := os.Getenv("MAESTRO_WDA_DEFAULT_ACTIVE_APP"); app != "" {
+		// WebDriverAgent reads this app's screen whenever it is in the foreground,
+		// and the app under test's otherwise. A system sheet that runs in its own
+		// process, such as the StoreKit payment sheet, is invisible to a flow
+		// without it.
+		settings["defaultActiveApplication"] = app
+	}
+	_ = c.UpdateSettings(settings)
 
 	return nil
 }
