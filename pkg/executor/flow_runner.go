@@ -46,6 +46,9 @@ type FlowRunner struct {
 	waitForIdleTimeout int
 	// Active runFlow timeout label (e.g. "3s") for enriching sub-step errors
 	runFlowTimeout string
+	// System alerts this flow dismissed, which stop at
+	// maxSystemAlertDismissals (system_alerts.go).
+	systemAlertDismissals int
 }
 
 // Run executes the flow and returns the result.
@@ -219,6 +222,11 @@ func (fr *FlowRunner) Run() FlowResult {
 	// flow's report or double-counting alongside the launchApp navigation.
 	// No-op for drivers that don't implement consoleLogReporter.
 	resetConsoleLogs(fr.driver)
+
+	// A system alert still up from the flow before would take this flow's
+	// first taps, so it is dismissed before the first step (when the driver
+	// does that: MAESTRO_WDA_DISMISS_SYSTEM_ALERTS).
+	fr.checkSystemAlert("", -1)
 
 	// Execute all steps
 	var flowError string
@@ -679,12 +687,24 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 	// Expand variables in a copy: the flow keeps the ${...} template for the
 	// next time this step runs (a count: rerun reuses the parsed flow). A
 	// ${...} that throws fails the step and nothing runs, as in Maestro.
+	//
+	// Named before expansion, as the report shows steps, so a value from
+	// outside the flow (-e, --env-file) never reaches the systemAlerts record.
+	desc, _ := fr.stepNames(step)
 	step = cloneForRun(step)
 	var result *core.CommandResult
+	alertNote := ""
 	if err := fr.script.ExpandStep(step); err != nil {
 		result = expressionFailed(err)
 	} else {
 		result = fr.runStep(idx, step, &artifacts)
+		// A step that failed to find its element runs once more when a system
+		// alert covering the app was dismissed, and its error names one that was
+		// left alone (MAESTRO_WDA_DISMISS_SYSTEM_ALERTS). The report has the
+		// dismissal on command idx already.
+		result, alertNote, _ = fr.afterFailedLookup(step, desc, idx, result, func() *core.CommandResult {
+			return fr.runStep(idx, step, &artifacts)
+		})
 	}
 	result = fr.maskTypedResult(step, result)
 
@@ -702,6 +722,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		status = report.StatusFailed
 		errorInfo = commandResultToError(result)
 		if errorInfo != nil {
+			errorInfo.Message += alertNote
 			errorMsg = errorInfo.Message
 		}
 		// Enrich error with WebView/CDP context
@@ -1783,14 +1804,23 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		fr.subCommands = nil
 	}
 
+	alertNote := ""
+	var dismissal *report.SystemAlert
 	// Expand once, before the handler, as executeStep does: a ${...} that
 	// throws fails the step and nothing runs.
 	if err := fr.script.ExpandStep(step); err != nil {
 		result = expressionFailed(err)
 	} else {
 		result = fr.runNestedStep(step)
+		// As in executeStep. The note goes on the error, which is what a nested
+		// step's report entry and console line show.
+		result, alertNote, dismissal = fr.afterFailedLookup(step, describe, -1, result, func() *core.CommandResult {
+			return fr.runNestedStep(step)
+		})
 	}
 	result = fr.maskTypedResult(step, result)
+	unnoted := result
+	result = withSystemAlertNote(result, alertNote)
 
 	duration := time.Since(start).Milliseconds()
 
@@ -1848,9 +1878,18 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		Duration:  &duration,
 	}
 
+	if dismissal != nil {
+		cmd.SystemAlerts = []report.SystemAlert{*dismissal}
+	}
+
 	// Add error info if failed
 	if !result.Success && result.Error != nil {
-		cmd.Error = commandResultToError(result)
+		cmd.Error = commandResultToError(unnoted)
+		if cmd.Error == nil {
+			cmd.Error = commandResultToError(result)
+		} else {
+			cmd.Error.Message += alertNote
+		}
 	}
 
 	// Add nested sub-commands for compound steps

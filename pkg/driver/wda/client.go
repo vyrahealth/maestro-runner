@@ -782,6 +782,21 @@ func (c *Client) TapAlertButton(label string) error {
 	return err
 }
 
+// ActiveAppBundleID returns the bundle ID of the app WDA reads now: the
+// session's active application, which lookups and the alert calls use.
+func (c *Client) ActiveAppBundleID() (string, error) {
+	resp, err := c.get(c.sessionPath("/wda/activeAppInfo"))
+	if err != nil {
+		return "", err
+	}
+	if value, ok := resp["value"].(map[string]interface{}); ok {
+		if bundleID, ok := value["bundleId"].(string); ok {
+			return bundleID, nil
+		}
+	}
+	return "", fmt.Errorf("invalid active app response")
+}
+
 // GetOrientation returns the current orientation.
 func (c *Client) GetOrientation() (string, error) {
 	resp, err := c.get(c.sessionPath("/orientation"))
