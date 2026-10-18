@@ -45,6 +45,7 @@ func newWarmServer(t *testing.T) *warmServer {
 	warmRoots = roots
 	t.Cleanup(func() { warmRoots = nil })
 	t.Cleanup(resetWarm)
+	t.Setenv("MAESTRO_RUNNER_TELEMETRY", "1")
 	t.Setenv("MAESTRO_RUNNER_TELEMETRY_URL", ws.URL)
 	return ws
 }
