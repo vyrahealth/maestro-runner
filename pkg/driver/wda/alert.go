@@ -73,11 +73,18 @@ func (d *Driver) findOnSystemAlert(sel flow.Selector) *core.ElementInfo {
 		return nil
 	}
 	if buttons, err := d.client.AlertButtons(); err == nil {
-		if label, ok := pickAlertButton(sel.Text, buttons); ok {
+		if label, ok := namedAlertButton(sel.Text, buttons); ok {
 			return &core.ElementInfo{Text: label, Class: systemAlertButtonClass, Visible: true, Enabled: true}
 		}
 	}
-	if d.alertLookup == alertLookupAll && matchesText(straightQuotes(sel.Text), straightQuotes(text)) {
+	matches := matchesText(straightQuotes(sel.Text), straightQuotes(text))
+	if strictSelectors() {
+		// The title and the message are elements of their own to Maestro;
+		// WDA joins them with a newline.
+		t := straightQuotes(text)
+		matches = maestroTextMatches(straightQuotes(sel.Text), append(strings.Split(t, "\n"), t)...)
+	}
+	if d.alertLookup == alertLookupAll && matches {
 		return &core.ElementInfo{Text: text, Class: systemAlertTextClass, Visible: true, Enabled: true}
 	}
 	return nil
@@ -101,6 +108,27 @@ func pickAlertButton(pattern string, buttons []string) (string, bool) {
 	}
 	for _, b := range buttons {
 		if matchesText(straightQuotes(pattern), straightQuotes(b)) {
+			return b, true
+		}
+	}
+	return "", false
+}
+
+// namedAlertButton finds the button a flow's tap would press. The lookup and
+// the check that leaves a prompt to the flow both ask it, so a prompt is left
+// only when a tap can answer it.
+func namedAlertButton(pattern string, buttons []string) (string, bool) {
+	if strictSelectors() {
+		return strictAlertButton(pattern, buttons)
+	}
+	return pickAlertButton(pattern, buttons)
+}
+
+// strictAlertButton is pickAlertButton with MAESTRO_STRICT_SELECTORS: the
+// first button whose whole label the selector matches, as Maestro matches text.
+func strictAlertButton(pattern string, buttons []string) (string, bool) {
+	for _, b := range buttons {
+		if maestroTextMatches(straightQuotes(pattern), straightQuotes(b)) {
 			return b, true
 		}
 	}
@@ -197,7 +225,7 @@ func (d *Driver) answerUnnamedPrompt() bool {
 		return false
 	}
 	for _, name := range d.flowPromptButtons {
-		if _, ok := pickAlertButton(name, buttons); ok {
+		if _, ok := namedAlertButton(name, buttons); ok {
 			return false
 		}
 	}
