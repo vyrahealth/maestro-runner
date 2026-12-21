@@ -173,8 +173,16 @@ func TestClearState_HappyPath(t *testing.T) {
 	if !res.Success {
 		t.Fatalf("clearState failed: %v", res.Error)
 	}
-	if len(shell.commands) != 1 || shell.commands[0] != "pm clear com.test.app" {
-		t.Errorf("expected pm clear command, got %v", shell.commands)
+	// Stopped and its screens waited out, cleared, then its task waited out
+	// (core/androidclear.go).
+	want := []string{"am force-stop 'com.test.app'", "dumpsys activity activities | grep -cE 'Hist", "pm clear com.test.app", "dumpsys activity activities | grep -cE '^ *\\* Task"}
+	if len(shell.commands) != len(want) {
+		t.Fatalf("expected %d commands, got %q", len(want), shell.commands)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(shell.commands[i], w) {
+			t.Errorf("command %d = %q, want it to start with %q", i, shell.commands[i], w)
+		}
 	}
 }
 
@@ -477,21 +485,25 @@ func TestSetClipboard(t *testing.T) {
 	}
 }
 
+// PORTRAIT and LANDSCAPE are set over adb like the other orientations, as
+// Maestro does: the agent's Device.setOrientation never turned the display
+// (#256). LANDSCAPE is LANDSCAPE_LEFT.
 func TestSetOrientation_PortraitLandscape(t *testing.T) {
-	client := newTrackingClient()
-	driver := New(client, &core.PlatformInfo{}, &mockShell{})
-
-	for _, in := range []string{"PORTRAIT", "portrait", "LANDSCAPE", "landscape"} {
+	for in, want := range map[string]string{"PORTRAIT": "user_rotation 0", "portrait": "user_rotation 0", "LANDSCAPE": "user_rotation 1", "landscape": "user_rotation 1"} {
+		shell := &mockShell{}
+		driver := New(newTrackingClient(), &core.PlatformInfo{}, shell)
 		res := driver.setOrientation(&flow.SetOrientationStep{Orientation: in})
 		if !res.Success {
 			t.Errorf("setOrientation(%q): %v", in, res.Error)
 		}
+		if len(shell.commands) < 2 || !strings.HasSuffix(shell.commands[1], want) {
+			t.Errorf("setOrientation(%q) ran %v, want settings put system %s", in, shell.commands, want)
+		}
 	}
-	// Client error
-	client.setOrientErr = errors.New("nope")
-	res := driver.setOrientation(&flow.SetOrientationStep{Orientation: "PORTRAIT"})
+	shell := &mockShell{err: errors.New("nope")}
+	res := New(newTrackingClient(), &core.PlatformInfo{}, shell).setOrientation(&flow.SetOrientationStep{Orientation: "PORTRAIT"})
 	if res.Success {
-		t.Error("setOrientation should propagate client error")
+		t.Error("setOrientation should fail when adb fails")
 	}
 }
 
@@ -889,6 +901,7 @@ func TestSwipeWithAbsoluteCoords(t *testing.T) {
 func TestSwipeWithCoordinates(t *testing.T) {
 	shell := &mockShell{}
 	driver := New(newAdbSwipeClient(), &core.PlatformInfo{ScreenWidth: 1000, ScreenHeight: 2000}, shell)
+	driver.cachedScreenW, driver.cachedScreenH = 1000, 2000 // `wm size`, read once per session
 
 	// Percentage coords resolve to absolute via screen size.
 	res := driver.swipeWithCoordinates("50%,25%", "50%,75%", 200)
@@ -1610,11 +1623,11 @@ func TestTapOnPoint_LongPress(t *testing.T) {
 		t.Errorf("expected LongClick(50,50,2000), got %v", client.longClicks)
 	}
 
-	// LongPress flag with no duration → default 1000
+	// LongPress flag with no duration → default 3000, as Maestro
 	client.longClicks = nil
 	driver.tapOnPoint(&flow.TapOnPointStep{X: 10, Y: 20, LongPress: true})
-	if len(client.longClicks) != 1 || client.longClicks[0].Duration != 1000 {
-		t.Errorf("LongPress should default to 1000ms; got %v", client.longClicks)
+	if len(client.longClicks) != 1 || client.longClicks[0].Duration != 3000 {
+		t.Errorf("LongPress should default to 3000ms; got %v", client.longClicks)
 	}
 }
 
@@ -1664,6 +1677,7 @@ func TestTapOnPoint_Errors(t *testing.T) {
 func TestSwipe_StartEndStrings(t *testing.T) {
 	shell := &mockShell{}
 	driver := New(newAdbSwipeClient(), &core.PlatformInfo{ScreenWidth: 1000, ScreenHeight: 2000}, shell)
+	driver.cachedScreenW, driver.cachedScreenH = 1000, 2000 // `wm size`, read once per session
 	res := driver.swipe(&flow.SwipeStep{Start: "50%,25%", End: "50%,75%", Duration: 100})
 	if !res.Success {
 		t.Fatalf("swipe start/end failed: %v", res.Error)
@@ -1688,6 +1702,7 @@ func TestSwipe_AbsoluteXY(t *testing.T) {
 func TestSwipe_DirectionOnly(t *testing.T) {
 	shell := &mockShell{}
 	driver := New(newAdbSwipeClient(), &core.PlatformInfo{ScreenWidth: 1000, ScreenHeight: 2000}, shell)
+	driver.cachedScreenW, driver.cachedScreenH = 1000, 2000 // `wm size`, read once per session
 	// No start/end, no x/y, no selector → use Maestro coordinates
 	res := driver.swipe(&flow.SwipeStep{Direction: "up", Duration: 300})
 	if !res.Success {
@@ -2128,9 +2143,9 @@ func TestLongPressOn_DefaultDuration(t *testing.T) {
 	if len(client.longClicks) != 1 {
 		t.Fatalf("expected 1 LongClick, got %d", len(client.longClicks))
 	}
-	// Default duration = 1000 ms
-	if client.longClicks[0].Duration != 1000 {
-		t.Errorf("default duration: got %d, want 1000", client.longClicks[0].Duration)
+	// Default duration = 3000 ms, as Maestro
+	if client.longClicks[0].Duration != 3000 {
+		t.Errorf("default duration: got %d, want 3000", client.longClicks[0].Duration)
 	}
 }
 
@@ -2194,20 +2209,21 @@ func TestAssertVisible_NotFound(t *testing.T) {
 // =============================================================================
 
 // TestInputText_NoSelector_PrefersFocusedElement locks in the #122 fix:
-// with a focused element available, typing is element-scoped (reaches
-// WebView DOM inputs) instead of blind key events.
+// with a focused element available, text too long to type key by key is
+// element-scoped (reaches WebView DOM inputs) instead of blind key events.
 func TestInputText_NoSelector_PrefersFocusedElement(t *testing.T) {
+	const text = "hello from a longer message"
 	var typed string
 	client := &scriptedClient{trackingClient: newTrackingClient()}
 	client.activeElementReturn = makeFocusedElement("", &typed, nil, nil)
 	driver := New(client, &core.PlatformInfo{}, &mockShell{})
 
-	res := driver.inputText(&flow.InputTextStep{Text: "hello"})
+	res := driver.inputText(&flow.InputTextStep{Text: text})
 	if !res.Success {
 		t.Fatalf("inputText no-selector: %v", res.Error)
 	}
-	if typed != "hello" {
-		t.Errorf("expected element-scoped typing of %q, got %q", "hello", typed)
+	if typed != text {
+		t.Errorf("expected element-scoped typing of %q, got %q", text, typed)
 	}
 	if len(client.sendKeyActionsCalls) != 0 {
 		t.Errorf("expected no blind key actions, got %v", client.sendKeyActionsCalls)
@@ -2450,6 +2466,7 @@ func TestScroll_NoSelector_UsesADB(t *testing.T) {
 	client := &scriptedClient{trackingClient: newAdbSwipeClient()}
 	shell := &mockShell{}
 	driver := New(client, &core.PlatformInfo{ScreenWidth: 1000, ScreenHeight: 2000}, shell)
+	driver.cachedScreenW, driver.cachedScreenH = 1000, 2000 // `wm size`, read once per session
 
 	res := driver.scroll(&flow.ScrollStep{Direction: "down"})
 	if !res.Success {
@@ -2525,7 +2542,8 @@ func TestLaunchApp_HappyPath_NoClearState(t *testing.T) {
 
 func TestLaunchApp_ClearState_UsesClearAppDataRPC(t *testing.T) {
 	client := &appLifecycleClient{scriptedClient: &scriptedClient{trackingClient: newTrackingClient()}}
-	driver := New(client, &core.PlatformInfo{}, &mockShell{})
+	shell := &mockShell{}
+	driver := New(client, &core.PlatformInfo{}, shell)
 
 	res := driver.launchApp(&flow.LaunchAppStep{AppID: "com.test.app", ClearState: true})
 	if !res.Success {
@@ -2534,9 +2552,19 @@ func TestLaunchApp_ClearState_UsesClearAppDataRPC(t *testing.T) {
 	if len(client.clearAppDatas) != 1 || client.clearAppDatas[0] != "com.test.app" {
 		t.Errorf("expected ClearAppData com.test.app, got %v", client.clearAppDatas)
 	}
-	// clearState path should NOT also force-stop (the else-if).
+	// clearState path should NOT also force-stop over RPC (the else-if): it
+	// stops the app over the shell, waits out its screens, and after the clear
+	// waits out its task (core/androidclear.go).
 	if len(client.forceStops) != 0 {
-		t.Errorf("expected no ForceStop when clearState=true, got %v", client.forceStops)
+		t.Errorf("expected no ForceStop RPC when clearState=true, got %v", client.forceStops)
+	}
+	var stopped, waitedForTask bool
+	for _, cmd := range shell.commands {
+		stopped = stopped || cmd == "am force-stop 'com.test.app'"
+		waitedForTask = waitedForTask || strings.Contains(cmd, "* Task")
+	}
+	if !stopped || !waitedForTask {
+		t.Errorf("expected the shell force-stop and the task wait, got %q", shell.commands)
 	}
 }
 
@@ -2611,9 +2639,9 @@ func TestCopyTextFrom_Success(t *testing.T) {
 	if !res.Success {
 		t.Fatalf("copyTextFrom: %v", res.Error)
 	}
-	// Clipboard should have been set.
-	if client.clipboardText != "Hello World" {
-		t.Errorf("clipboard text: got %q, want %q", client.clipboardText, "Hello World")
+	// The device clipboard is left alone: the executor keeps the text.
+	if client.clipboardText != "" {
+		t.Errorf("clipboard text: got %q, want it untouched", client.clipboardText)
 	}
 	if text, ok := res.Data.(string); !ok || text != "Hello World" {
 		t.Errorf("result Data: got %v, want \"Hello World\"", res.Data)
@@ -3648,8 +3676,9 @@ func TestInputText_NoSelector_AppendsToExistingText(t *testing.T) {
 	}
 }
 
-// TestInputText_NoSelector_SetsWhenFieldIsEmpty: a field showing its hint, or
-// one whose hint state is not reported (an older agent), is set in one call.
+// TestInputText_NoSelector_SetsWhenFieldIsEmpty: long text for a field showing
+// its hint, or one whose hint state is not reported (an older agent), is set in
+// one call.
 func TestInputText_NoSelector_SetsWhenFieldIsEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3666,12 +3695,12 @@ func TestInputText_NoSelector_SetsWhenFieldIsEmpty(t *testing.T) {
 			client.activeElementReturn = field
 			driver := New(client, &core.PlatformInfo{}, &mockShell{})
 
-			res := driver.inputText(&flow.InputTextStep{Text: "a@b.co"})
+			res := driver.inputText(&flow.InputTextStep{Text: "someone.long@example.com"})
 			if !res.Success {
 				t.Fatalf("inputText: %v", res.Error)
 			}
-			if set != "a@b.co" {
-				t.Errorf("expected the field to be set to %q, got %q", "a@b.co", set)
+			if set != "someone.long@example.com" {
+				t.Errorf("expected the field to be set to %q, got %q", "someone.long@example.com", set)
 			}
 			if len(client.sendKeyActionsCalls) != 0 {
 				t.Errorf("expected no key events, got %v", client.sendKeyActionsCalls)
@@ -3697,5 +3726,77 @@ func TestTapOn_UnansweredClickIsNotRepeated(t *testing.T) {
 	}
 	if !strings.Contains(res.Message, "not repeated") || time.Since(start) > time.Second {
 		t.Errorf("message %q after %v; want an immediate 'not repeated' failure", res.Message, time.Since(start))
+	}
+}
+
+// TestInputText_NoSelector_TypesShortTextPerKey: short text for an empty field
+// goes in as key events, as Maestro types it, so apps that react per
+// keystroke (a code box advancing, an input mask) see every character. Text
+// key events cannot type, or too long to type key by key, is set in one call.
+func TestInputText_NoSelector_TypesShortTextPerKey(t *testing.T) {
+	for _, tc := range []struct {
+		text   string
+		perKey bool
+	}{
+		{"1234", true},
+		{"a@b.co", true},
+		{"12345678", true},
+		{"123456789", false},
+		{"héllo", false},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			var set string
+			client := &scriptedClient{trackingClient: newTrackingClient()}
+			field := makeFocusedElement("Code", &set, nil, nil)
+			field.SetShowingHint(true)
+			client.activeElementReturn = field
+			driver := New(client, &core.PlatformInfo{}, &mockShell{})
+
+			res := driver.inputText(&flow.InputTextStep{Text: tc.text})
+			if !res.Success {
+				t.Fatalf("inputText: %v", res.Error)
+			}
+			if tc.perKey {
+				if set != "" {
+					t.Errorf("field was set to %q; short text must go in as key events", set)
+				}
+				if len(client.sendKeyActionsCalls) != 1 || client.sendKeyActionsCalls[0] != tc.text {
+					t.Errorf("expected key events typing %q, got %v", tc.text, client.sendKeyActionsCalls)
+				}
+				return
+			}
+			if set != tc.text {
+				t.Errorf("expected the field to be set to %q, got %q", tc.text, set)
+			}
+			if len(client.sendKeyActionsCalls) != 0 {
+				t.Errorf("expected no key events, got %v", client.sendKeyActionsCalls)
+			}
+		})
+	}
+}
+
+// TestFocusStayedOn: focus that moved to another field while typing (a code
+// box advancing to the next) means the first field holds only part of the
+// text by design, so it is not read back and retyped.
+func TestFocusStayedOn(t *testing.T) {
+	first := uiautomator2.NewCachedElement("box1", "", uiautomator2.ElementRect{X: 0, Y: 0, Width: 100, Height: 100})
+	second := uiautomator2.NewCachedElement("box2", "", uiautomator2.ElementRect{X: 120, Y: 0, Width: 100, Height: 100})
+	for _, tc := range []struct {
+		name string
+		now  *uiautomator2.Element
+		want bool
+	}{
+		{"same field", first, true},
+		{"moved to the next box", second, false},
+		{"nothing focused", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &scriptedClient{trackingClient: newTrackingClient()}
+			client.activeElementReturn = tc.now
+			driver := New(client, &core.PlatformInfo{}, &mockShell{})
+			if got := driver.focusStayedOn(&NativeElement{elem: first, client: client, info: &core.ElementInfo{Bounds: core.Bounds{Width: 100, Height: 100}}}); got != tc.want {
+				t.Errorf("focusStayedOn = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

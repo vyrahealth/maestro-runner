@@ -27,6 +27,9 @@ type copyTextServer struct {
 	texts       []string
 	textReads   int
 	sourceReads int
+	// rect is the element's frame as WDA reports it; zero means the frame
+	// "total" has in copyTextSource.
+	rect map[string]interface{}
 }
 
 func (s *copyTextServer) start(t *testing.T, sourceOK bool) *httptest.Server {
@@ -62,7 +65,11 @@ func (s *copyTextServer) start(t *testing.T, sourceOK bool) *httptest.Server {
 			}
 			jsonResponse(w, map[string]interface{}{"value": s.texts[i]})
 		case strings.HasSuffix(p, "/rect"):
-			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"x": 20, "y": 100, "width": 200, "height": 30}})
+			rect := s.rect
+			if rect == nil {
+				rect = map[string]interface{}{"x": 20, "y": 100, "width": 200, "height": 30}
+			}
+			jsonResponse(w, map[string]interface{}{"value": rect})
 		case strings.HasSuffix(p, "/displayed"):
 			jsonResponse(w, map[string]interface{}{"value": true})
 		default:
@@ -99,6 +106,27 @@ func TestCopyTextFromFallsBackToPageSource(t *testing.T) {
 	res := d.copyTextFrom(&flow.CopyTextFromStep{Selector: flow.Selector{ID: "total"}})
 	if !res.Success || res.Data != "42" {
 		t.Fatalf("copied %q (success=%v), want the value %q: %s", res.Data, res.Success, "42", res.Message)
+	}
+}
+
+// The page source can rank a selector's matches differently from WDA's
+// lookup. A match at other bounds is another element, so the step fails
+// instead of copying its text.
+func TestCopyTextFromPageSourceNeedsTheSameBounds(t *testing.T) {
+	s := &copyTextServer{
+		texts: []string{textError},
+		rect:  map[string]interface{}{"x": 20, "y": 400, "width": 200, "height": 30},
+	}
+	server := s.start(t, true)
+	defer server.Close()
+	d := createTestDriver(server)
+
+	res := d.copyTextFrom(&flow.CopyTextFromStep{Selector: flow.Selector{ID: "total"}})
+	if res.Success {
+		t.Fatalf("copied %q from a page-source element at other bounds", res.Data)
+	}
+	if !strings.Contains(res.Message, "at the bounds WDA reported") {
+		t.Errorf("message should say no element had those bounds: %s", res.Message)
 	}
 }
 

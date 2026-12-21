@@ -317,8 +317,10 @@ func seeConnected(optional bool) flow.Step {
 
 const connectedDesc = `assertVisible: text="Connected"`
 
-// checkCalls are the calls only the system alert check makes.
-var checkCalls = []string{"GET /wda/activeAppInfo", "GET /alert/text", "GET /wda/alert/buttons", clickAlertButton}
+// checkCalls are the calls only the system alert check makes. The alert's text
+// and buttons are not among them: since 1.1.30 a text lookup that finds
+// nothing in the app reads those too, to see permission prompts.
+var checkCalls = []string{"GET /wda/activeAppInfo", clickAlertButton}
 
 func TestSystemAlertsOff_ARunSendsWDANothingNew(t *testing.T) {
 	phone := newPhoneWDA(t)
@@ -369,8 +371,8 @@ func TestNoSystemAlert_OnlyTheCheckRuns(t *testing.T) {
 	}
 	calls, _, _ := phone.seen()
 	// Once as the flow starts, once for the failed lookup.
-	if n := count(calls, "GET /alert/text"); n != 2 {
-		t.Errorf("the check read the alert %d times, want 2", n)
+	if n := count(calls, "GET /wda/activeAppInfo"); n != 2 {
+		t.Errorf("the check ran %d times, want 2", n)
 	}
 	if n := count(calls, "GET /wda/alert/buttons") + len(phone.queries()) + count(calls, clickAlertButton); n != 0 {
 		t.Errorf("with no alert up, the check read buttons or tapped: %v", calls)

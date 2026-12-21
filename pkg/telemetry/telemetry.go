@@ -1,8 +1,9 @@
 // Package telemetry sends one anonymous usage event per maestro-runner run.
 //
-// The event holds counts, versions and fixed-list values only: no machine or
-// user id, no flow or file names, selectors, app ids, URLs, environment
-// values or error messages. Nothing is written on the user's machine.
+// The event holds counts, versions and fixed-list values (an Appium run's
+// server is one of them: a known cloud's name, "local" or "other"): no machine
+// or user id, no flow or file names, selectors, app ids, URLs, credentials,
+// environment values or error messages. Nothing is written on the user's machine.
 // In Vyra's fork it is off unless MAESTRO_RUNNER_TELEMETRY is set: the event
 // goes to a third party, and a run from a Vyra machine sends nothing unless
 // someone decides it should. DO_NOT_TRACK or MAESTRO_RUNNER_NO_TELEMETRY
@@ -10,7 +11,7 @@
 // MAESTRO_RUNNER_TELEMETRY_DEBUG the event is printed instead of sent. See
 // docs: https://open.devicelab.dev/maestro-runner/docs/telemetry
 //
-// It is separate from the update check, which is unchanged.
+// It is separate from the update check.
 package telemetry
 
 import (
@@ -57,6 +58,7 @@ type Event struct {
 	Platform           string         `json:"platform,omitempty"`
 	Driver             string         `json:"driver,omitempty"`
 	DeviceKind         string         `json:"device_kind,omitempty"`
+	AppiumVendor       string         `json:"appium_vendor,omitempty"`
 	OSMajor            string         `json:"os_major"`
 	Devices            int            `json:"devices"`
 	FlowsTotal         int            `json:"flows_total"`
@@ -94,6 +96,7 @@ type Run struct {
 	Platform  string   // android, ios, web
 	Driver    string
 	Cloud     bool     // an Appium cloud provider ran it
+	AppiumURL string   // only its vendor is sent (AppiumVendor)
 	Devices   int      // devices used
 	FlowPaths []string // top-level flow files, relative to the folder given (for the project id)
 	Outcome   string   // completed, setup_failed, crashed, interrupted
@@ -117,6 +120,9 @@ func Build(run Run, index *report.Index, reportDir string) Event {
 		FailureKinds:  map[string]int{},
 		RunOutcome:    oneOf(run.Outcome, "completed", "setup_failed", "crashed", "interrupted"),
 		DurationS:     int(run.Duration.Round(time.Second) / time.Second),
+	}
+	if ev.Driver == "appium" {
+		ev.AppiumVendor = AppiumVendor(run.AppiumURL)
 	}
 	if ev.Platform == "web" {
 		ev.DeviceKind = "browser"
@@ -201,24 +207,32 @@ func SendWithin(ev Event, limit time.Duration) {
 		fmt.Fprintf(os.Stderr, "telemetry (debug, not sent): %s\n", body)
 		return
 	}
-	url := endpoint
-	if u := os.Getenv("MAESTRO_RUNNER_TELEMETRY_URL"); u != "" {
-		url = u
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpointURL(), bytes.NewReader(body))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "maestro-runner")
-	resp, err := http.DefaultClient.Do(req)
+	client := http.DefaultClient
+	if c := warmClient(); c != nil {
+		client = c
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
 	_ = resp.Body.Close()
+}
+
+// endpointURL is where the event goes.
+func endpointURL() string {
+	if u := os.Getenv("MAESTRO_RUNNER_TELEMETRY_URL"); u != "" {
+		return u
+	}
+	return endpoint
 }
 
 // Notice is the line printed after a local run while telemetry is on. It is

@@ -14,7 +14,9 @@ import (
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/iosinstall"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
+	"github.com/devicelab-dev/maestro-runner/pkg/simulator"
 )
 
 // Tap commands
@@ -55,6 +57,14 @@ func (d *Driver) tapOn(step *flow.TapOnStep) *core.CommandResult {
 		return errorResult(err, fmt.Sprintf("Element not found: %s", selectorDesc(step.Selector)))
 	}
 
+	if info != nil && info.Class == systemAlertButtonClass {
+		label := info.Text
+		if err := d.answerAlert(func() error { return d.client.TapAlertButton(label) }); err != nil {
+			return errorResult(err, fmt.Sprintf("Failed to tap system alert button: %s", label))
+		}
+		return successResult(fmt.Sprintf("Tapped system alert button: %s", info.Text), info)
+	}
+
 	// If Point is specified WITH selector, tap at relative position within element bounds
 	if step.Point != "" && info != nil && info.Bounds.Width > 0 {
 		px, py, parseErr := core.ParsePointCoords(step.Point, info.Bounds.Width, info.Bounds.Height)
@@ -79,6 +89,10 @@ func (d *Driver) tapOn(step *flow.TapOnStep) *core.CommandResult {
 		}
 		x := float64(info.Bounds.X + info.Bounds.Width/2)
 		y := float64(info.Bounds.Y + info.Bounds.Height/2)
+		x, y, info, err = d.aimClearOfKeyboard(step.Selector, info, x, y)
+		if err != nil {
+			return keyboardBlocked(step.Selector, err)
+		}
 		if err := d.client.LongPress(x, y, durationSec); err != nil {
 			return errorResult(err, fmt.Sprintf("Press for %.2fs failed", durationSec))
 		}
@@ -103,6 +117,13 @@ func (d *Driver) tapOn(step *flow.TapOnStep) *core.CommandResult {
 			info = fresh
 			x, y, onScreen = d.tapPoint(info.Bounds)
 		}
+	}
+	if onScreen {
+		x, y, info, err = d.aimClearOfKeyboard(step.Selector, info, x, y)
+		if err != nil {
+			return keyboardBlocked(step.Selector, err)
+		}
+		isTextField = strings.Contains(info.Class, "TextField")
 	}
 
 	tapped := false
@@ -190,6 +211,77 @@ func (d *Driver) tapPoint(b core.Bounds) (x, y float64, onScreen bool) {
 		return 0, 0, false
 	}
 	return float64(left+right) / 2, float64(top+bottom) / 2, true
+}
+
+// keyboardRefindMs bounds the lookup of a tap's target after the keyboard
+// that covered it was hidden.
+const keyboardRefindMs = 2000
+
+// aimClearOfKeyboard returns where to tap info's element, planned at (x, y),
+// so the touch does not press a key: when the software keyboard covers that
+// point it hides the keyboard and looks sel up again, then aims at the part
+// of the element above the keyboard if it is still covered, else fails
+// (core.KeyboardGuard). It asks for the keyboard only after a step that may
+// have left it up. The element returned is the one last found.
+func (d *Driver) aimClearOfKeyboard(sel flow.Selector, info *core.ElementInfo, x, y float64) (float64, float64, *core.ElementInfo, error) {
+	if !d.keyboardMayBeUp || core.IsIOSKeyboardType(info.Class) {
+		return x, y, info, nil
+	}
+	target := info.Bounds
+	guard := core.KeyboardGuard{
+		Keyboard: func() (*core.Bounds, error) {
+			kb, err := d.keyboardFrame()
+			if err == nil && kb == nil {
+				d.keyboardMayBeUp = false
+			}
+			return kb, err
+		},
+		OnKeyboard: func() bool { return d.onKeyboard(target) },
+		Hide:       func() { d.hideKeyboard(&flow.HideKeyboardStep{}) },
+		Refind: func() (core.Bounds, float64, float64, bool) {
+			fresh, err := d.findElementForTap(sel, true, keyboardRefindMs)
+			if err != nil || fresh == nil {
+				return core.Bounds{}, 0, 0, false
+			}
+			fx, fy, ok := d.tapPoint(fresh.Bounds)
+			if ok {
+				info = fresh
+			}
+			return fresh.Bounds, fx, fy, ok
+		},
+	}
+	tx, ty, _, err := guard.Aim(target, x, y)
+	return tx, ty, info, err
+}
+
+// onKeyboard reports whether the element with bounds b belongs to the
+// keyboard (a key, its return button), read from the page source; false when
+// the source cannot be read.
+func (d *Driver) onKeyboard(b core.Bounds) bool {
+	src, err := d.client.LookupSource()
+	if err != nil {
+		return false
+	}
+	elems, err := ParsePageSource(src)
+	if err != nil {
+		return false
+	}
+	for _, e := range elems {
+		if e.Bounds != b {
+			continue
+		}
+		for p := e; p != nil; p = p.Parent {
+			if p.Type == "XCUIElementTypeKeyboard" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// keyboardBlocked is the result of a tap whose target the keyboard covers.
+func keyboardBlocked(sel flow.Selector, err error) *core.CommandResult {
+	return errorResult(err, fmt.Sprintf("%s is under the keyboard and could not be tapped: %v", selectorDesc(sel), err))
 }
 
 // dragAndDrop long-presses the from-target, then drags it onto the to-target.
@@ -282,6 +374,11 @@ func (d *Driver) doubleTapOn(step *flow.DoubleTapOnStep) *core.CommandResult {
 		return errorResult(perr, fmt.Sprintf("Invalid point coordinates: %v", perr))
 	}
 	x, y := float64(px), float64(py)
+	if step.Selector.Point == "" {
+		if x, y, info, err = d.aimClearOfKeyboard(step.Selector, info, x, y); err != nil {
+			return keyboardBlocked(step.Selector, err)
+		}
+	}
 
 	if err := d.client.DoubleTap(x, y); err != nil {
 		return errorResult(err, "Double tap failed")
@@ -304,6 +401,11 @@ func (d *Driver) longPressOn(step *flow.LongPressOnStep) *core.CommandResult {
 		return errorResult(perr, fmt.Sprintf("Invalid point coordinates: %v", perr))
 	}
 	x, y := float64(px), float64(py)
+	if step.Selector.Point == "" {
+		if x, y, info, err = d.aimClearOfKeyboard(step.Selector, info, x, y); err != nil {
+			return keyboardBlocked(step.Selector, err)
+		}
+	}
 
 	duration := float64(step.DurationMs) / 1000.0
 	if duration <= 0 {
@@ -366,6 +468,9 @@ func (d *Driver) assertVisible(step *flow.AssertVisibleStep) *core.CommandResult
 
 	info, err := d.findElement(step.Selector, assertionOptional(step.IsOptional()), step.TimeoutMs)
 	if err != nil {
+		if axServerDown(err) {
+			return errorResult(err, fmt.Sprintf("Element not visible: %s: %v", selectorDesc(step.Selector), err))
+		}
 		return errorResult(err, fmt.Sprintf("Element not visible: %s", selectorDesc(step.Selector)))
 	}
 
@@ -427,7 +532,7 @@ func (d *Driver) assertVisibleCount(step *flow.AssertVisibleStep, want int) *cor
 // countVisibleMatchesOnce takes one page-source snapshot and counts the
 // selector's visible matches.
 func (d *Driver) countVisibleMatchesOnce(sel flow.Selector) (int, error) {
-	pageSource, err := d.client.Source()
+	pageSource, err := d.client.LookupSource()
 	if err != nil {
 		return 0, err
 	}
@@ -462,7 +567,7 @@ func (d *Driver) assertNotVisible(step *flow.AssertNotVisibleStep) *core.Command
 			return successResult("Element is not visible", nil)
 		}
 
-		if time.Now().After(deadline) {
+		if time.Now().After(deadline) || axServerDown(err) {
 			if err != nil {
 				return errorResult(err, fmt.Sprintf("Could not check that %s is not visible: %v", selectorDesc(step.Selector), err))
 			}
@@ -513,7 +618,7 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 					func(s string) error { return d.client.ElementSendKeys(info.ID, s, d.typingFrequency) },
 					func() error { return d.client.ElementClear(info.ID) },
 				)
-				note := core.ConfirmTypedText(field, text, before, logger.Warn)
+				note := core.ConfirmTypedText(field, text, before, step.Retypes(), logger.Warn)
 				return successResult(fmt.Sprintf("Entered text: %s%s%s", text, unicodeWarning, note), info)
 			}
 		}
@@ -533,17 +638,15 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 	// anyway is how text ends up somewhere other than the field the flow named
 	// while the step still reports success — the failure #139 chased on
 	// Android. Fail here instead, where the cause is still legible.
-	if ok, observed := d.waitForTypingTarget(); !ok {
+	focusedID, ok, observed := d.waitForTypingTarget()
+	if !ok {
 		err := fmt.Errorf("no keyboard appeared and no element took keyboard focus within 1s (%s)", observed)
 		return errorResult(err, "inputText: "+err.Error()+
 			" — the text would have been typed with nothing focused; check that the preceding tap focused a text field")
 	}
 
 	// Read the focused field first, as the element-scoped path above does, so
-	// what typing did to it can be checked afterwards. The element is taken
-	// before typing, so a field that moves focus as it fills (a one-digit code
-	// box) is still the one read back.
-	focusedID, _ := d.client.GetActiveElement()
+	// what typing did to it can be checked afterwards (see focusedReadBack).
 	before := ""
 	if focusedID != "" {
 		before, _ = d.client.ElementText(focusedID)
@@ -553,16 +656,80 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 		return errorResult(err, "Input text failed")
 	}
 
-	note := ""
-	if focusedID != "" {
-		field := core.TextFieldFuncs(
-			func() (string, error) { return d.client.ElementText(focusedID) },
-			func(s string) error { return d.client.ElementSendKeys(focusedID, s, d.typingFrequency) },
-			func() error { return d.client.ElementClear(focusedID) },
-		)
-		note = core.ConfirmTypedText(field, text, before, logger.Warn)
-	}
+	note := d.focusedReadBack(focusedID, text, before, step.Retypes())
 	return successResult(fmt.Sprintf("Entered text: %s%s%s", text, unicodeWarning, note), nil)
+}
+
+// focusedReadBack reads the field that had focus before typing and retypes
+// characters that went missing, through the same check as typing into an
+// element (core.ConfirmTypedText). It returns the note for the step result.
+//
+// It reads nothing back, and so never retypes, when what the field holds is
+// not expected to be what was typed:
+//
+//   - The text has a newline or a tab. A single-line field takes "\n" as
+//     submit and "\t" as next, so "query\n" leaves "query" behind, and
+//     retyping would submit a second time.
+//   - Focus has moved to another element. A field that hands focus on as it
+//     fills (one-digit code boxes, split date or card fields) holds only its
+//     own part of the text; the rest went to the fields after it.
+//   - The field gained a character that was not typed. A mask or a formatter
+//     inserted it ("12/20" after "122025" in a MM/YY field, a smart dash),
+//     and retyping gives the same result. Only a field that holds what was
+//     typed with characters missing, wherever they went missing, is retyped.
+//     A max length that cuts the text short looks the same, and gets one
+//     retype that leaves the same value and a warning in the step's message.
+//     With MAESTRO_STRICT_TYPING set a gained character is retyped too: a real
+//     iPhone's keyboard sometimes adds one.
+func (d *Driver) focusedReadBack(focusedID, text, before string, retype bool) string {
+	if focusedID == "" || strings.ContainsAny(text, "\n\t") {
+		return ""
+	}
+	if afterID, err := d.client.GetActiveElement(); err != nil || afterID != focusedID {
+		return ""
+	}
+	after, err := d.client.ElementText(focusedID)
+	if err != nil || (!onlyDropped(text, before, after) && !core.StrictTyping()) {
+		return ""
+	}
+	read := false
+	field := core.TextFieldFuncs(
+		func() (string, error) {
+			// The first read is the one just taken; later ones, after a
+			// retype, go to the device.
+			if !read {
+				read = true
+				return after, nil
+			}
+			return d.client.ElementText(focusedID)
+		},
+		func(s string) error { return d.client.ElementSendKeys(focusedID, s, d.typingFrequency) },
+		func() error { return d.client.ElementClear(focusedID) },
+	)
+	return core.ConfirmTypedText(field, text, before, retype, logger.Warn)
+}
+
+// onlyDropped reports whether typing text into a field that held before left
+// it holding text with characters missing and nothing added: every character
+// the field gained appears in text, in order. Typing appends, so text the
+// field held before stays in front of what was typed.
+func onlyDropped(text, before, after string) bool {
+	gained := after
+	if before != "" && strings.HasPrefix(after, before) {
+		gained = strings.TrimPrefix(after, before)
+	}
+	rest := []rune(text)
+	for _, r := range gained {
+		i := 0
+		for i < len(rest) && rest[i] != r {
+			i++
+		}
+		if i == len(rest) {
+			return false
+		}
+		rest = rest[i+1:]
+	}
+	return true
 }
 
 // waitForTypingTarget polls up to about a second for evidence that typed keys
@@ -584,12 +751,13 @@ func (d *Driver) inputText(step *flow.InputTextStep) *core.CommandResult {
 // therefore rejected flows that had always worked (#143); requiring only that
 // *something* can receive the keys keeps the #139 protection without depending
 // on the field being individually addressable.
-// It also returns a short description of what it last observed when it finds
-// nothing. Both signals failing is ambiguous from the outside — a query that
+// It returns the id of the element holding keyboard focus, or "" when only the
+// keyboard was seen, and a short description of what it last observed when it
+// finds nothing. Both signals failing is ambiguous from the outside — a query that
 // errored looks exactly like one that legitimately reported nothing focused —
 // and that ambiguity is what made the original report of #143 hard to act on.
 // Saying which happened, and why, turns the next such report into a diagnosis.
-func (d *Driver) waitForTypingTarget() (bool, string) {
+func (d *Driver) waitForTypingTarget() (string, bool, string) {
 	var observed string
 	for i := 0; i < 5; i++ {
 		if i > 0 {
@@ -602,7 +770,7 @@ func (d *Driver) waitForTypingTarget() (bool, string) {
 		elemID, err := d.client.GetActiveElement()
 		switch {
 		case err == nil && elemID != "":
-			return true, ""
+			return elemID, true, ""
 		case err != nil:
 			observed = fmt.Sprintf("active element unavailable (%v)", err)
 		default:
@@ -611,7 +779,7 @@ func (d *Driver) waitForTypingTarget() (bool, string) {
 
 		visible, kbErr := d.keyboardVisible()
 		if visible {
-			return true, ""
+			return "", true, ""
 		}
 		if kbErr != nil {
 			observed += fmt.Sprintf("; keyboard query failed (%v)", kbErr)
@@ -619,7 +787,7 @@ func (d *Driver) waitForTypingTarget() (bool, string) {
 			observed += "; keyboard not on screen"
 		}
 	}
-	return false, observed
+	return "", false, observed
 }
 
 // keyboardVisible reports whether the software keyboard is on screen.
@@ -643,6 +811,11 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 	if err == nil && elemID != "" {
 		// Got active element - try to read its text
 		currentText, textErr := d.client.ElementText(elemID)
+		if textErr == nil && chars < len([]rune(currentText)) && d.showsPlaceholder(elemID, currentText) {
+			// WDA reads an empty field's placeholder as its text: keeping
+			// "the rest" of it would type the placeholder into the field.
+			currentText = ""
+		}
 		if textErr == nil {
 			textLen := len([]rune(currentText)) // Use runes for proper Unicode handling
 
@@ -685,12 +858,110 @@ func (d *Driver) eraseText(step *flow.EraseTextStep) *core.CommandResult {
 	return successResult(fmt.Sprintf("Erased %d characters", chars), nil)
 }
 
-func (d *Driver) hideKeyboard(step *flow.HideKeyboardStep) *core.CommandResult {
-	// iOS: tap outside to dismiss keyboard, or press Done button
-	// Try pressing the "return" key (ignore error - keyboard might not be visible)
-	_ = d.client.SendKeys("\n", 0)
+// showsPlaceholder reports whether text, read from an element, is its
+// placeholder: WDA's text of an empty text field is the placeholder.
+func (d *Driver) showsPlaceholder(elemID, text string) bool {
+	placeholder, err := d.client.ElementAttribute(elemID, "placeholderValue")
+	return err == nil && placeholder != "" && placeholder == text
+}
 
-	return successResult("Attempted to hide keyboard", nil)
+// keyboardFrame returns the software keyboard's frame, nil when none is on
+// screen.
+func (d *Driver) keyboardFrame() (*core.Bounds, error) {
+	ids, err := d.client.FindElements("class chain", "**/XCUIElementTypeKeyboard")
+	if err != nil || len(ids) == 0 {
+		return nil, err
+	}
+	x, y, w, h, err := d.client.ElementRect(ids[0])
+	if err != nil {
+		return nil, err
+	}
+	if w <= 0 || h <= 0 {
+		return nil, nil
+	}
+	return &core.Bounds{X: x, Y: y, Width: w, Height: h}, nil
+}
+
+// hideKeyboard dismisses the software keyboard the way Maestro's iOS driver
+// does: two short drags (up, then left) that a scroll view turns into a
+// dismissal. It no longer presses return, which in a form submits it or
+// closes the screen. With no keyboard up it does nothing, as in Maestro. A
+// keyboard that will not go is left up, and the step still passes, as in
+// Maestro.
+func (d *Driver) hideKeyboard(step *flow.HideKeyboardStep) *core.CommandResult {
+	kb, err := d.keyboardFrame()
+	if err == nil && kb == nil {
+		d.keyboardMayBeUp = false
+		return successResult("No keyboard to hide", nil)
+	}
+	if d.dismissKeyboard(kb) {
+		d.keyboardMayBeUp = false
+		return successResult("Keyboard hidden", nil)
+	}
+	logger.Info("[wda] hideKeyboard: the keyboard is still visible after the dismiss drags")
+	return successResult("Keyboard still visible (not dismissible here)", nil)
+}
+
+const (
+	// keyboardDragMs is how long each dismissing drag moves: Maestro's 50 ms.
+	keyboardDragMs = 50
+	// keyboardDragFraction is each drag's length as a share of the screen:
+	// Maestro's 3%.
+	keyboardDragFraction = 0.03
+)
+
+// keyboardDragPause is how long the keyboard gets to go after each drag.
+var keyboardDragPause = 300 * time.Millisecond
+
+// dismissKeyboard makes Maestro's two keyboard-dismissing drags and reports
+// whether the keyboard went. kb is the keyboard's frame, nil when unknown.
+// Maestro starts them at the exact centre of the screen, where a 50 ms drag
+// still presses the control under it; they start at the point nearest the
+// centre that no control covers (core.KeyboardDragStart). With no such point
+// the keyboard stays. When the screen cannot be read, the centre is used, as
+// in Maestro.
+func (d *Driver) dismissKeyboard(kb *core.Bounds) bool {
+	w, h, err := d.screenSize()
+	if err != nil {
+		return false
+	}
+	keyboardTop := h
+	if kb != nil {
+		keyboardTop = kb.Y
+	}
+	sx, sy, ok := w/2, h/2, true
+	if src, err := d.client.LookupSource(); err == nil {
+		if elems, err := ParsePageSource(src); err == nil {
+			elems = FilterOutOfBounds(elems, w, h)
+			nodes := make([]core.ScreenNode, 0, len(elems))
+			for _, e := range elems {
+				if kb == nil && e.Type == "XCUIElementTypeKeyboard" && e.Bounds.Height > 0 {
+					keyboardTop = e.Bounds.Y
+				}
+				nodes = append(nodes, core.ScreenNode{Type: e.Type, Bounds: e.Bounds, Leaf: len(e.Children) == 0})
+			}
+			sx, sy, ok = core.KeyboardDragStart(nodes, w, h, keyboardTop)
+		}
+	}
+	if !ok {
+		logger.Debug("[wda] hideKeyboard: no point clear of controls to start the dismiss drags")
+		return false
+	}
+	x, y := float64(sx), float64(sy)
+	ends := [][2]float64{
+		{x, y - float64(h)*keyboardDragFraction},
+		{x - float64(w)*keyboardDragFraction, y},
+	}
+	for _, end := range ends {
+		if err := d.client.Flick(x, y, end[0], end[1], keyboardDragMs); err != nil {
+			return false
+		}
+		time.Sleep(keyboardDragPause)
+		if visible, err := d.keyboardVisible(); err == nil && !visible {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Driver) acceptAlert(step *flow.AcceptAlertStep) *core.CommandResult {
@@ -721,13 +992,19 @@ func (d *Driver) waitForAlert(timeoutMs int, accept bool) *core.CommandResult {
 		case <-ctx.Done():
 			return successResult(fmt.Sprintf("No alert to %s", action), nil)
 		default:
-			var err error
+			answer := d.client.DismissAlert
 			if accept {
-				err = d.client.AcceptAlert()
-			} else {
-				err = d.client.DismissAlert()
+				answer = d.client.AcceptAlert
 			}
-			if err == nil {
+			if _, err := d.client.AlertText(); err == nil {
+				if err := d.answerAlert(answer); err != nil {
+					return errorResult(err, fmt.Sprintf("Failed to %s alert", action))
+				}
+				return successResult(fmt.Sprintf("Alert %sed", action), nil)
+			}
+			// /alert/text has failed: either no alert yet, or WDA can't read
+			// one it could still answer, as before.
+			if err := answer(); err == nil {
 				return successResult(fmt.Sprintf("Alert %sed", action), nil)
 			}
 			time.Sleep(500 * time.Millisecond)
@@ -1392,7 +1669,7 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	}
 
 	if d.udid != "" {
-		d.alertAction = resolveAlertAction(permissions)
+		d.alertAction = d.flowAlertAction(permissions)
 	}
 
 	// Convert arguments map to iOS launch arguments format
@@ -1447,14 +1724,13 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 		// driver settles on screenshots itself.
 		"animationCoolOffTimeout": 0,
 		"defaultAlertAction":      d.alertAction,
-	}
-	if permissionAlertsOnly() {
-		sessionSettings["defaultAlertAction"] = ""
-		sessionSettings["autoClickAlertSelector"] = permissionAlertSelector(d.alertAction)
-	} else if d.alertAction == "accept" {
-		sessionSettings["acceptAlertButtonSelector"] = "**/XCUIElementTypeButton[`label BEGINSWITH[c] 'Allow' OR label ==[c] 'OK'`]"
-	} else if d.alertAction == "dismiss" {
-		sessionSettings["dismissAlertButtonSelector"] = "**/XCUIElementTypeButton[`label CONTAINS[c] 'Don't Allow' OR label CONTAINS[c] 'Dont Allow'`]"
+		"autoClickAlertSelector":  autoClickAlertSelector(d.alertAction, d.localPromptLabels(d.alertAction)),
+		// acceptAlert and dismissAlert name their button whatever the
+		// permissions: without a match WDA taps by position (dismiss the
+		// first button, accept the last), which on a stacked alert is the
+		// wrong end: "Allow Once" for a dismiss.
+		"acceptAlertButtonSelector":  acceptAlertButtonSelector,
+		"dismissAlertButtonSelector": dismissAlertButtonSelector,
 	}
 	_ = d.client.UpdateSettings(sessionSettings)
 
@@ -1469,36 +1745,22 @@ func (d *Driver) launchApp(step *flow.LaunchAppStep) *core.CommandResult {
 	// before launching it unless the flow says `stopApp: false`. Without the stop,
 	// a relaunch only brought a running app to the front, still where it was, so
 	// a flow checking what survives a restart tested nothing.
+	resuming := false
 	if hasArgs || step.StopApp == nil || *step.StopApp {
 		_ = d.client.TerminateApp(bundleID)
+	} else {
+		resuming = d.inBackground(bundleID)
 	}
 
 	// Launch the app (with or without args)
-	if err := d.launchKnownApp(bundleID, launchArgs, launchEnv); err != nil {
+	if err := d.client.LaunchAppWithArgs(bundleID, launchArgs, launchEnv); err != nil {
 		return errorResult(err, fmt.Sprintf("Failed to launch app: %s", bundleID))
+	}
+	if resuming {
+		d.waitAfterResume()
 	}
 
 	return successResult(fmt.Sprintf("Launched app: %s", bundleID), nil)
-}
-
-// unknownAppWait is how long launchKnownApp waits before it launches again.
-// A variable so tests can shorten it.
-var unknownAppWait = 2 * time.Second
-
-// launchKnownApp launches the app, and once more after a short wait when iOS
-// says it does not know the app yet. Right after a clearState reinstall the
-// install has finished but FrontBoard has not registered the app, so the first
-// launch fails ("Application ... is unknown to FrontBoard"); on the E2E iPhone
-// that was 1 to 3 launches a night, each costing its flow a retry. An app that
-// really is not installed fails the second launch too, so the step still fails.
-func (d *Driver) launchKnownApp(bundleID string, args []string, env map[string]string) error {
-	err := d.client.LaunchAppWithArgs(bundleID, args, env)
-	if err == nil || !strings.Contains(err.Error(), "unknown to FrontBoard") {
-		return err
-	}
-	logger.Info("[wda] iOS does not know %s yet; launching again in %v", bundleID, unknownAppWait)
-	time.Sleep(unknownAppWait)
-	return d.client.LaunchAppWithArgs(bundleID, args, env)
 }
 
 func (d *Driver) stopApp(step *flow.StopAppStep) *core.CommandResult {
@@ -1718,34 +1980,25 @@ func (d *Driver) resetKeychain() *core.CommandResult {
 	return successResult("Simulator keychain reset", nil)
 }
 
+// A real device's app is removed and put back through iosinstall: devicectl
+// on a Mac, go-ios over usbmuxd when devicectl is missing or fails. Variables
+// so tests can replace them.
+var (
+	deviceUninstall = iosinstall.Uninstall
+	deviceInstall   = iosinstall.Install
+)
+
 func (d *Driver) clearAppStateDevice(bundleID string) *core.CommandResult {
-	if !devicectlAvailable() {
-		// No Xcode on this host (a Linux machine the phone is plugged into): go-ios does both
-		// steps over usbmuxd.
-		if err := goiosUninstall(d.udid, bundleID); err != nil {
-			return errorResult(fmt.Errorf("go-ios uninstall failed: %w", err),
-				"Failed to uninstall app on device")
-		}
-		if err := goiosInstall(d.udid, d.appFile); err != nil {
-			return errorResult(fmt.Errorf("go-ios install failed: %w", err),
-				"Failed to reinstall app on device")
-		}
-		return successResult(fmt.Sprintf("Cleared state for %s (uninstall+reinstall, go-ios)", bundleID), nil)
+	uninstalledWith, err := deviceUninstall(d.udid, bundleID)
+	if err != nil {
+		return errorResult(err, "Failed to uninstall app on device")
 	}
-
-	// Uninstall via xcrun devicectl (uses remoted, doesn't disrupt usbmuxd port forwarding)
-	if output, err := devicectlRun("device", "uninstall", "app", "--device", d.udid, bundleID); err != nil {
-		return errorResult(fmt.Errorf("devicectl uninstall failed: %w: %s", err, string(output)),
-			"Failed to uninstall app on device")
+	installedWith, err := deviceInstall(d.udid, d.appFile)
+	if err != nil {
+		return errorResult(err, "Failed to reinstall app on device")
 	}
-
-	// Reinstall via xcrun devicectl
-	if output, err := devicectlRun("device", "install", "app", "--device", d.udid, d.appFile); err != nil {
-		return errorResult(fmt.Errorf("devicectl install failed: %w: %s", err, string(output)),
-			"Failed to reinstall app on device")
-	}
-
-	return successResult(fmt.Sprintf("Cleared state for %s (uninstall+reinstall)", bundleID), nil)
+	logger.Info("clearState: uninstalled %s with %s and reinstalled it with %s", bundleID, uninstalledWith, installedWith)
+	return successResult(fmt.Sprintf("Cleared state for %s (uninstall with %s, reinstall with %s)", bundleID, uninstalledWith, installedWith), nil)
 }
 
 // Clipboard
@@ -1764,7 +2017,7 @@ func (d *Driver) copyTextFrom(step *flow.CopyTextFromStep) *core.CommandResult {
 	if info.ID != "" && info.Text == "" {
 		text, err := d.client.ElementText(info.ID)
 		if err != nil {
-			text, err = d.pageSourceText(step.Selector)
+			text, err = d.pageSourceText(step.Selector, info.Bounds)
 		}
 		if err != nil {
 			return errorResult(err, fmt.Sprintf("Could not read the text of %s: %v", selectorDesc(step.Selector), err))
@@ -1780,20 +2033,29 @@ func (d *Driver) copyTextFrom(step *flow.CopyTextFromStep) *core.CommandResult {
 	}
 }
 
-// pageSourceText finds sel in the page source and returns the element's text
-// in Maestro's order: value, placeholder, label (see elementText).
-func (d *Driver) pageSourceText(sel flow.Selector) (string, error) {
-	var info *core.ElementInfo
-	var err error
-	if sel.HasRelativeSelector() {
-		info, err = d.findElementRelativeOnce(sel)
-	} else {
-		info, err = d.findElementByPageSourceOnce(sel)
-	}
+// pageSourceText finds the element a WDA lookup found in the page source and
+// returns its text in Maestro's order: value, placeholder, label (see
+// elementText). The page source can rank a selector's matches differently
+// from WDA's own lookup, so only a match with the bounds WDA reported counts;
+// with none, it fails rather than copy another element's text. Only a WDA
+// lookup returns an element id, and those are plain text and id selectors, so
+// there is no relative selector to resolve here.
+func (d *Driver) pageSourceText(sel flow.Selector, want core.Bounds) (string, error) {
+	pageSource, err := d.client.LookupSource()
 	if err != nil {
 		return "", err
 	}
-	return info.Text, nil
+	allElements, err := ParsePageSource(pageSource)
+	if err != nil {
+		return "", err
+	}
+	for _, e := range FilterBySelector(allElements, sel) {
+		if e.Bounds == want {
+			return elementText(e), nil
+		}
+	}
+	return "", fmt.Errorf("the page source has no element matching %s at the bounds WDA reported (%d,%d %dx%d)",
+		selectorDesc(sel), want.X, want.Y, want.Width, want.Height)
 }
 
 func (d *Driver) pasteText(step *flow.PasteTextStep) *core.CommandResult {
@@ -1992,6 +2254,9 @@ func (d *Driver) waitUntil(step *flow.WaitUntilStep) *core.CommandResult {
 				if err == nil && info != nil {
 					return successResult("Element became visible", info)
 				}
+				if axServerDown(err) {
+					return errorResult(err, fmt.Sprintf("Could not wait for '%s': %v", selector.Describe(), err))
+				}
 			} else {
 				// Single attempt for not visible check. Only a lookup that
 				// read the screen and found no match means the element is
@@ -1999,6 +2264,9 @@ func (d *Driver) waitUntil(step *flow.WaitUntilStep) *core.CommandResult {
 				info, err := d.findElementOnce(*step.NotVisible)
 				if isNotFound(err) || (err == nil && info == nil) {
 					return successResult("Element became not visible", nil)
+				}
+				if axServerDown(err) {
+					return errorResult(err, fmt.Sprintf("Could not check that '%s' is not visible: %v", selector.Describe(), err))
 				}
 				unreadable = err
 				if unreadable != nil {
@@ -2345,41 +2613,92 @@ func (d *Driver) resetIOSPermission(appID, permission string) error {
 	return nil
 }
 
-// resolveAlertAction determines the WDA defaultAlertAction from a permission map.
-// Returns "accept" for all-allow, "dismiss" for all-deny, "" for mixed.
-func resolveAlertAction(permissions map[string]string) string {
-	if len(permissions) == 0 {
-		return "accept"
-	}
+// Selectors for WDA's autoClickAlertSelector setting, which is how the runner
+// answers permission prompts. The alert monitor reports the first alert of ANY
+// active app, the app under test included, and defaultAlertAction taps a
+// button on it even when acceptAlertButtonSelector matches nothing (the last
+// button of an alert, so the "OK" of an app's own "Invalid Credentials"
+// alert). autoClickAlertSelector takes priority over defaultAlertAction and
+// taps only a match, so an alert with no "Allow…" (or "Don't Allow…" / "Ask
+// App Not to Track") button is left for the flow. Setting it to "" turns the
+// monitor off. A permission prompt answered "OK" (Face ID on a device) or
+// "Continue" (contacts, iOS 18+) is not auto-accepted.
+const (
+	autoAcceptAlertSelector  = "**/XCUIElementTypeButton[`label BEGINSWITH[c] 'Allow'`]"
+	autoDismissAlertSelector = "**/XCUIElementTypeButton[`(label BEGINSWITH[c] 'Don' AND label CONTAINS[c] 'Allow') OR label BEGINSWITH[c] 'Ask App Not'`]"
+)
 
-	// Check for "all" key
-	if val, ok := permissions["all"]; ok && len(permissions) == 1 {
-		switch strings.ToLower(val) {
-		case "allow":
-			return "accept"
-		case "deny":
-			return "dismiss"
-		}
-	}
+// Selectors for the buttons acceptAlert and dismissAlert tap. Only a button
+// with no match falls back to WDA's positional pick. The apostrophe in
+// "Don't Allow" is matched as "Don…Allow": a quote inside the predicate ends
+// its string, and the selector that had one never matched.
+const (
+	acceptAlertButtonSelector  = "**/XCUIElementTypeButton[`label BEGINSWITH[c] 'Allow' OR label ==[c] 'OK' OR label ==[c] 'Continue' OR label ==[c] 'Open' OR label ==[c] 'Yes'`]"
+	dismissAlertButtonSelector = "**/XCUIElementTypeButton[`(label BEGINSWITH[c] 'Don' AND label CONTAINS[c] 'Allow') OR label BEGINSWITH[c] 'Ask App Not' OR label ==[c] 'Cancel' OR label ==[c] 'Not Now' OR label ==[c] 'Close' OR label ==[c] 'No' OR label ==[c] 'Dismiss'`]"
+)
 
-	// Check if all values are the same
-	var lastVal string
-	for _, v := range permissions {
-		lower := strings.ToLower(v)
-		if lastVal == "" {
-			lastVal = lower
-		} else if lastVal != lower {
-			return "" // Mixed permissions
-		}
-	}
-	switch lastVal {
-	case "allow":
-		return "accept"
-	case "deny":
-		return "dismiss"
+// autoClickAlertSelector returns the autoClickAlertSelector for an alert
+// action from resolveAlertAction: "" (monitor off) when there is none. On a
+// simulator in another language, labels adds the prompt buttons as iOS words
+// them there ("Erlauben" in German), each matched as a whole label.
+func autoClickAlertSelector(alertAction string, labels core.IOSPromptLabels) string {
+	var sel string
+	switch alertAction {
+	case "accept":
+		sel = autoAcceptAlertSelector
+	case "dismiss":
+		sel = autoDismissAlertSelector
 	default:
 		return ""
 	}
+	var extra []string
+	for _, l := range labels.Labels(alertAction) {
+		// The label goes inside a quoted predicate string inside a
+		// backtick-quoted class chain; one that would end either is left out.
+		if strings.ContainsAny(l, "'`\\\"") {
+			continue
+		}
+		extra = append(extra, "label ==[c] '"+l+"'")
+	}
+	if len(extra) == 0 {
+		return sel
+	}
+	return strings.TrimSuffix(sel, "`]") + " OR " + strings.Join(extra, " OR ") + "`]"
+}
+
+// localPromptLabels is, on a simulator, its prompt vocabulary in its preferred
+// languages, read the first time an action needs it. A real device, no
+// action, or strings that cannot be read keep the English labels.
+func (d *Driver) localPromptLabels(alertAction string) core.IOSPromptLabels {
+	if alertAction == "" {
+		return core.IOSPromptLabels{}
+	}
+	d.promptLabelsOnce.Do(func() {
+		if d.loadPromptLabels != nil {
+			d.promptLabels = d.loadPromptLabels()
+			return
+		}
+		if d.info == nil || !d.info.IsSimulator || d.udid == "" {
+			return
+		}
+		pairs, err := simulator.PromptStringPairs(d.udid)
+		if err != nil {
+			logger.Debug("[wda] permission prompt strings unavailable, English labels only: %v", err)
+			return
+		}
+		d.promptLabels = core.NewIOSPromptLabels(pairs)
+		if n := len(d.promptLabels.Labels("accept")) + len(d.promptLabels.Labels("dismiss")); n > 0 {
+			logger.Debug("[wda] %d localized permission prompt labels", n)
+		}
+	})
+	return d.promptLabels
+}
+
+// resolveAlertAction determines the WDA defaultAlertAction from a permission map.
+// Returns "accept" for all-allow, "dismiss" for all-deny, "" for mixed. The
+// rule lives in core so the DeviceLab iOS driver answers prompts the same way.
+func resolveAlertAction(permissions map[string]string) string {
+	return core.IOSAlertAction(permissions)
 }
 
 // getIOSPermissions returns all common iOS privacy services.

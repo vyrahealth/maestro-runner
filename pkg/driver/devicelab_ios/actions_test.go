@@ -75,7 +75,7 @@ func TestTapVariants(t *testing.T) {
 	if len(acts) != 4 {
 		t.Fatalf("acts = %d", len(acts))
 	}
-	if acts[0].Kind != "longPress" || *acts[0].HoldMs != 1000 {
+	if acts[0].Kind != "longPress" || *acts[0].HoldMs != 3000 {
 		t.Errorf("longPress = %+v", acts[0])
 	}
 	if acts[1].Kind != "doubleTap" {
@@ -86,6 +86,24 @@ func TestTapVariants(t *testing.T) {
 	}
 	if acts[3].Kind != "longPress" {
 		t.Errorf("tapOn longPress = %+v", acts[3])
+	}
+}
+
+// An explicit duration is held as given, not floored to a second.
+func TestLongPressHonoursShortDuration(t *testing.T) {
+	d, fa, _ := newTestDriver(t, screenOf(node(1, "Cell", "Row", 0, 100, 400, 50)))
+	d.Execute(&flow.LongPressOnStep{Selector: flow.Selector{Text: "Row"}, DurationMs: 500})
+	d.Execute(&flow.TapOnStep{Selector: flow.Selector{Text: "Row"}, Point: "10%, 50%", DurationMs: 500})
+	d.Execute(&flow.TapOnPointStep{X: 10, Y: 20, DurationMs: 500})
+	d.Execute(&flow.TapOnPointStep{X: 10, Y: 20, LongPress: true})
+	acts := fa.sent("act")
+	if len(acts) != 4 {
+		t.Fatalf("acts = %d", len(acts))
+	}
+	for i, want := range []float64{500, 500, 500, 3000} {
+		if acts[i].Kind != "longPress" || acts[i].HoldMs == nil || *acts[i].HoldMs != want {
+			t.Errorf("act %d = %+v, want longPress hold %v", i, acts[i], want)
+		}
 	}
 }
 
@@ -389,9 +407,10 @@ func TestHideKeyboard(t *testing.T) {
 	d, _, _ := newTestDriver(t, func(cmd string, _ Args) (*Response, error) {
 		return ok(&Payload{Visible: visible}), nil
 	})
-	// A keyboard that stays up is not an error, as in Maestro.
-	if res := d.Execute(&flow.HideKeyboardStep{}); !res.Success {
-		t.Fatalf("keyboard still up should pass, as in Maestro: %s", res.Message)
+	// A keyboard that stays up fails the step, as in Maestro, and says what
+	// to use instead.
+	if res := d.Execute(&flow.HideKeyboardStep{}); res.Success || !strings.Contains(res.Message, "pressKey: Enter") {
+		t.Fatalf("keyboard still up should fail and name pressKey: Enter: %+v", res)
 	}
 	visible = false
 	if res := d.Execute(&flow.HideKeyboardStep{}); !res.Success {
@@ -495,18 +514,70 @@ func TestScreenshotAndCrop(t *testing.T) {
 }
 
 func TestAlert(t *testing.T) {
-	d, fa, _ := newTestDriver(t, func(cmd string, _ Args) (*Response, error) {
-		return ok(&Payload{Present: true, Message: "Allow?"}), nil
+	d, fa, _ := newTestDriver(t, func(cmd string, a Args) (*Response, error) {
+		p := &Payload{Present: true, Title: "Allow?", Buttons: []string{"Don’t Allow", "Allow"}}
+		if a.Action != "read" {
+			p.Message = "tapped " + a.Button
+		}
+		return ok(p), nil
 	})
-	if res := d.Execute(&flow.AcceptAlertStep{}); !res.Success || !strings.Contains(res.Message, "Allow?") {
+	if res := d.Execute(&flow.AcceptAlertStep{}); !res.Success || !strings.Contains(res.Message, "tapped Allow") {
 		t.Fatalf("res = %+v", res)
 	}
-	if a := fa.sent("alert")[0]; a.Action != "accept" {
-		t.Fatalf("alert = %+v", a)
+	sent := fa.sent("alert")
+	if len(sent) != 2 || sent[0].Action != "read" || sent[1].Action != "accept" || sent[1].Button != "Allow" {
+		t.Fatalf("alert = %+v", sent)
 	}
 	d2, _, _ := newTestDriver(t, screenOf())
 	if res := d2.Execute(&flow.DismissAlertStep{BaseStep: flow.BaseStep{TimeoutMs: 50}}); !res.Success || !strings.Contains(res.Message, "no alert") {
 		t.Fatalf("res = %+v", res)
+	}
+}
+
+// An alert whose buttons cannot be named for the answer fails the step and
+// taps nothing: a dismiss never taps "Allow".
+func TestDismissAlertRefusesAffirmativeOnly(t *testing.T) {
+	d, fa, _ := newTestDriver(t, func(cmd string, a Args) (*Response, error) {
+		return ok(&Payload{Present: true, Title: "Track?", Buttons: []string{"Allow", "Allow Once"}}), nil
+	})
+	if res := d.Execute(&flow.DismissAlertStep{}); res.Success {
+		t.Fatalf("res = %+v", res)
+	}
+	for _, a := range fa.sent("alert") {
+		if a.Action != "read" {
+			t.Fatalf("tapped: %+v", a)
+		}
+	}
+}
+
+func TestAlertStepButton(t *testing.T) {
+	stacked := []string{"Einmal erlauben", "Beim Verwenden der App erlauben", "Nicht erlauben"}
+	for _, tc := range []struct {
+		action  string
+		buttons []string
+		want    string
+	}{
+		{"dismiss", []string{"Allow Once", "Allow While Using App", "Don’t Allow"}, "Don’t Allow"},
+		{"accept", []string{"Allow Once", "Allow While Using App", "Don’t Allow"}, "Allow Once"},
+		{"dismiss", []string{"Ask App Not to Track", "Allow"}, "Ask App Not to Track"},
+		{"dismiss", []string{"Delete", "Archive", "Cancel"}, "Cancel"},
+		// Unknown labels: by layout.
+		{"dismiss", stacked, "Nicht erlauben"},
+		{"accept", stacked, "Einmal erlauben"},
+		{"dismiss", []string{"Abbrechen", "Löschen"}, "Abbrechen"},
+		{"accept", []string{"Abbrechen", "Löschen"}, "Löschen"},
+		{"dismiss", []string{"Got it"}, "Got it"},
+		{"accept", []string{"Got it"}, "Got it"},
+		// The layout's pick reads as the other answer: refuse.
+		{"dismiss", []string{"Allow", "Später"}, "Später"},
+		{"dismiss", []string{"Allow", "Allow Once"}, ""},
+		{"accept", []string{"Später", "Cancel"}, "Später"},
+		{"accept", []string{"Cancel", "Not Now"}, ""},
+		{"accept", nil, ""},
+	} {
+		if got := alertStepButton(tc.action, tc.buttons); got != tc.want {
+			t.Errorf("%s %q = %q, want %q", tc.action, tc.buttons, got, tc.want)
+		}
 	}
 }
 
@@ -760,5 +831,39 @@ func TestTapDoesNotHitAStalePointWhenTheElementLeft(t *testing.T) {
 	}
 	if n := len(fa.sent("act")); n != 0 {
 		t.Errorf("taps = %d, want 0", n)
+	}
+}
+
+// The agent reads the field back and retypes once when keys went missing,
+// unless that would do harm: `retype: false` leaves a short field as it is,
+// and text with a newline or a tab, which the field never shows, would read
+// back short every time and press return twice (a double submit).
+func TestInputTextVerifyFlag(t *testing.T) {
+	d, fa, _ := newTestDriver(t, func(cmd string, _ Args) (*Response, error) {
+		return ok(&Payload{Typed: true}), nil
+	})
+	no := false
+	steps := []*flow.InputTextStep{
+		{Text: "jane"},
+		{Text: "jane", Retype: &no},
+		{Text: "query\n"},
+		{Text: "a\tb"},
+	}
+	for _, s := range steps {
+		if r := d.Execute(s); !r.Success {
+			t.Fatalf("%q: %s", s.Text, r.Message)
+		}
+	}
+	types := fa.sent("type")
+	if len(types) != len(steps) {
+		t.Fatalf("types = %+v", types)
+	}
+	if types[0].Verify != nil {
+		t.Errorf("plain text: verify = %v, want the agent's default", *types[0].Verify)
+	}
+	for i, ty := range types[1:] {
+		if ty.Verify == nil || *ty.Verify {
+			t.Errorf("%q: verify = %v, want false", steps[i+1].Text, ty.Verify)
+		}
 	}
 }

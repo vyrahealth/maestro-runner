@@ -3,19 +3,22 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
-	"github.com/danielpaulus/go-ios/ios/zipconduit"
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	wdadriver "github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 	"github.com/devicelab-dev/maestro-runner/pkg/flutter"
+	"github.com/devicelab-dev/maestro-runner/pkg/iosinstall"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
 
@@ -38,8 +41,54 @@ type iosDeviceInfo struct {
 	IsSimulator bool
 }
 
-// getIOSDeviceInfoFn is getIOSDeviceInfo, as a variable so tests can run CreateIOSDriver without
-// a device.
+// sessionEndTimeout bounds ending the session on a WDA the run did not start,
+// so stopping a run (Ctrl-C included) cannot wait the client's full minute on
+// a WDA that no longer answers. A variable so tests can shorten it.
+var sessionEndTimeout = 5 * time.Second
+
+// urlIsLocalPort reports whether rawURL is a WDA on this machine at port: a
+// loopback host with that port.
+func urlIsLocalPort(rawURL string, port uint16) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	switch u.Hostname() {
+	case "127.0.0.1", "localhost", "::1":
+		return u.Port() == strconv.Itoa(int(port))
+	}
+	return false
+}
+
+// wdaURL is the URL of the running WebDriverAgent the run drives (--wda-url),
+// or "" when the run builds and starts its own. Only --driver wda reads it.
+func wdaURL(cfg *RunConfig) string {
+	if iosDriverName(cfg.Driver) != "wda" {
+		return ""
+	}
+	return strings.TrimSpace(cfg.WDAURL)
+}
+
+// reuseWDA reports whether the run keeps its WebDriverAgent running for the
+// next run and reuses one an earlier run kept (--reuse-wda). Only --driver
+// wda reads it, and --wda-url, which drives a WDA something else started,
+// takes precedence.
+func reuseWDA(cfg *RunConfig) bool {
+	return cfg.ReuseWDA && iosDriverName(cfg.Driver) == "wda" && wdaURL(cfg) == ""
+}
+
+// wdaPortBusy reports whether the iOS device udid is in use by another run:
+// its WDA port is bound, and not by a WDA an earlier --reuse-wda run kept
+// that no run holds now, which this run reuses or stops.
+func wdaPortBusy(udid string) bool {
+	return !wdadriver.ExternalForward() && isPortInUse(wdadriver.PortFromUDID(udid)) && !wdadriver.KeptIdle(udid)
+}
+
+// getIOSDeviceInfoFn is getIOSDeviceInfo, as a variable so tests can run
+// CreateIOSDriver without a device.
 var getIOSDeviceInfoFn = getIOSDeviceInfo
 
 // CreateIOSDriver creates the iOS driver cfg.Driver names. Exported for
@@ -59,6 +108,12 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 
 	udid := getFirstDevice(cfg)
 
+	// Auto-detection skips a device whose WDA port is bound, and an attached
+	// WDA binds it, so attaching names its device.
+	if udid == "" && wdaURL(cfg) != "" {
+		return nil, nil, fmt.Errorf("--wda-url needs the device named with --device <UDID>")
+	}
+
 	if udid == "" {
 		// Try to find booted simulator or connected physical device
 		printSetupStep("Finding iOS device...")
@@ -76,9 +131,31 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		logger.Info("Using specified iOS device: %s", udid)
 	}
 
-	// Check if device port is already in use (another instance using this device)
+	// --reuse-wda takes the device's run lock now, so two runs never drive
+	// one kept WDA. Without it, a WDA an earlier --reuse-wda run kept, and
+	// no run holds, is stopped: such a run starts and stops its own.
 	port := wdadriver.PortFromUDID(udid)
-	if !wdadriver.ExternalForward() && !wdadriver.AttachExisting() && isPortInUse(port) {
+	reuse := reuseWDA(cfg)
+	var runner *wdadriver.Runner
+	if reuse {
+		runner = wdadriver.NewRunner(udid, cfg.TeamID, cfg.WDABundleID)
+		if err := runner.KeepRunning(); err != nil {
+			return nil, nil, fmt.Errorf("device %s is in use: %w", udid, err)
+		}
+	} else if wdaURL(cfg) == "" && wdadriver.KeptIdle(udid) {
+		wdadriver.StopKept(udid)
+	}
+	started := false
+	defer func() {
+		if reuse && !started {
+			runner.Release() // lets go of the lock; a reused WDA stays up
+		}
+	}()
+
+	// Check if device port is already in use (another instance using this device).
+	// A --wda-url on this device's own port binds it on purpose, and a WDA
+	// kept for --reuse-wda is checked once it is known not to be reused.
+	if !reuse && !wdadriver.ExternalForward() && !urlIsLocalPort(wdaURL(cfg), port) && isPortInUse(port) {
 		return nil, nil, fmt.Errorf("device %s is in use (port %d already bound)\n"+
 			"Another maestro-runner instance may be using this device.\n"+
 			"Hint: Wait for it to finish or use a different device with --device <UDID>", udid, port)
@@ -104,15 +181,21 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		printSetupSuccess("App installed")
 	}
 
-	// 2-4. Attach to a WDA something else started, or install, build and start our own.
-	var runner *wdadriver.Runner
-	wdaPort := port
-	if wdadriver.AttachExisting() {
-		printSetupStep(fmt.Sprintf("Attaching to the running WDA on port %d...", port))
-		if err := wdadriver.WaitForRunning(wdadriver.NewClient(port), wdadriver.AttachTimeout); err != nil {
-			return nil, nil, fmt.Errorf("MAESTRO_WDA_ATTACH: %w", err)
+	// 2-4. Drive the WDA already running at --wda-url, or install, build and
+	// start our own (with --reuse-wda, the one an earlier run kept, if it
+	// can be reused).
+	var client *wdadriver.Client
+	if rawURL := wdaURL(cfg); rawURL != "" {
+		attached, err := wdadriver.NewClientURL(rawURL)
+		if err != nil {
+			return nil, nil, fmt.Errorf("--wda-url: %w", err)
 		}
-		printSetupSuccess("WDA attached")
+		printSetupStep(fmt.Sprintf("Connecting to the running WDA at %s...", rawURL))
+		if err := wdadriver.WaitForRunning(attached, wdadriver.AttachTimeout); err != nil {
+			return nil, nil, fmt.Errorf("--wda-url: %w", err)
+		}
+		printSetupSuccess("WDA connected")
+		client = attached
 	} else {
 		// 2. Verify bundled WDA is present (no auto-download — releases ship WDA)
 		if !cfg.NoDriverInstall {
@@ -126,7 +209,9 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		// 3. Create WDA runner
 		printSetupStep("Building WDA...")
 		logger.Info("Building WDA for device %s (team ID: %s)", udid, cfg.TeamID)
-		runner = wdadriver.NewRunner(udid, cfg.TeamID, cfg.WDABundleID)
+		if runner == nil {
+			runner = wdadriver.NewRunner(udid, cfg.TeamID, cfg.WDABundleID)
+		}
 		ctx := context.Background()
 
 		if err := runner.Build(ctx); err != nil {
@@ -136,32 +221,57 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		logger.Info("WDA build completed successfully")
 		printSetupSuccess("WDA built")
 
-		// 4. Start WDA
-		printSetupStep("Starting WDA...")
-		logger.Info("Starting WDA on device %s (port: %d)", udid, runner.Port())
-		if err := runner.Start(ctx); err != nil {
-			logger.Error("WDA start failed: %v", err)
-			runner.Cleanup()
-			return nil, nil, fmt.Errorf("WDA start failed: %w", err)
+		reused := false
+		if reuse {
+			if err := runner.Reattach(ctx); err != nil {
+				logger.Info("--reuse-wda: starting a new WDA: %v", err)
+			} else {
+				reused = true
+				printSetupSuccess(fmt.Sprintf("Reusing the running WDA on port %d", runner.Port()))
+			}
 		}
-		logger.Info("WDA started successfully on port %d", runner.Port())
-		printSetupSuccess("WDA started")
-		wdaPort = runner.Port()
-	}
 
-	// 5. Create WDA client
-	printSetupSuccess(fmt.Sprintf("WDA port: %d", wdaPort))
-	client := wdadriver.NewClient(wdaPort)
-	stopRunner := func() {
-		if runner != nil {
+		// 4. Start WDA
+		if !reused {
+			if reuse && isPortInUse(port) {
+				return nil, nil, fmt.Errorf("device %s is in use (port %d already bound)\n"+
+					"Hint: Wait for whatever uses the port to finish or use a different device with --device <UDID>", udid, port)
+			}
+			printSetupStep("Starting WDA...")
+			logger.Info("Starting WDA on device %s (port: %d)", udid, runner.Port())
+			if err := runner.Start(ctx); err != nil {
+				logger.Error("WDA start failed: %v", err)
+				runner.Cleanup()
+				return nil, nil, fmt.Errorf("WDA start failed: %w", err)
+			}
+			logger.Info("WDA started successfully on port %d", runner.Port())
+			printSetupSuccess("WDA started")
+			printSetupSuccess(fmt.Sprintf("WDA port: %d", runner.Port()))
+		}
+		client = wdadriver.NewClient(runner.Port())
+	}
+	started = true
+
+	// stopWDA stops the WDA this run started. An attached WDA belongs to
+	// whatever started it, and one kept for --reuse-wda to the next run, so
+	// for those only this run's session is ended and the WDA is left running.
+	stopWDA := func() {
+		if runner != nil && !reuse {
 			runner.Cleanup()
+			return
+		}
+		if runner != nil {
+			defer runner.Release()
+		}
+		if err := client.DeleteSessionWithin(sessionEndTimeout); err != nil {
+			logger.Debug("ending the session on the attached WDA: %v", err)
 		}
 	}
 
 	// 6. Get device info
 	deviceInfo, err := getIOSDeviceInfoFn(udid)
 	if err != nil {
-		stopRunner()
+		stopWDA()
 		return nil, nil, fmt.Errorf("get device info: %w", err)
 	}
 
@@ -205,7 +315,7 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	wdaDrv.SetAppFile(cfg.AppFile)
 
 	// Cleanup function
-	cleanup := stopRunner
+	cleanup := stopWDA
 
 	var driver core.Driver = wdaDrv
 
@@ -296,9 +406,8 @@ func findBootedSimulator() (string, error) {
 				if deviceMap, ok := device.(map[string]interface{}); ok {
 					if udid, ok := deviceMap["udid"].(string); ok && udid != "" {
 						// Skip simulators whose WDA port is already in use
-						port := wdadriver.PortFromUDID(udid)
-						if isPortInUse(port) {
-							logger.Info("Skipping booted simulator %s: port %d in use", udid, port)
+						if wdaPortBusy(udid) {
+							logger.Info("Skipping booted simulator %s: port %d in use", udid, wdadriver.PortFromUDID(udid))
 							continue
 						}
 						return udid, nil
@@ -399,9 +508,6 @@ func getPhysicalDeviceInfo(udid string) (*iosDeviceInfo, error) {
 // getPhysicalDeviceInfoViaDevicectl reads a physical device's name and iOS version from
 // `xcrun devicectl device info details`, which also covers devices connected over the network.
 func getPhysicalDeviceInfoViaDevicectl(udid string) (*iosDeviceInfo, error) {
-	if !devicectlAvailable() {
-		return nil, fmt.Errorf("devicectl not available")
-	}
 	tmp, err := os.CreateTemp("", "devicectl-info-*.json")
 	if err != nil {
 		return nil, err
@@ -461,35 +567,32 @@ func getIOSDeviceInfo(udid string) (*iosDeviceInfo, error) {
 	return getPhysicalDeviceInfo(udid)
 }
 
+// installOnDevice installs on a physical device; a variable so tests can
+// replace it.
+var installOnDevice = iosinstall.Install
+
 // installIOSApp installs an app on an iOS device (simulator or physical).
 //
-// Strategy for physical devices:
-//  1. Prefer `xcrun devicectl device install app` (Apple's modern CoreDevice
-//     installer, iOS 17+ friendly) — set MAESTRO_RUNNER_IOS_INSTALLER=zipconduit
-//     to skip.
-//  2. Fall back to go-ios zipconduit for older Xcode / macOS or on devicectl
-//     failure. Both paths run with installTimeout so an unresponsive install
-//     service surfaces as an error instead of hanging forever.
+// A physical device goes through iosinstall: `xcrun devicectl device install
+// app` (Apple's CoreDevice installer, iOS 17+ friendly), falling back to the
+// go-ios zip conduit when devicectl is missing or fails.
+// MAESTRO_RUNNER_IOS_INSTALLER=zipconduit skips devicectl and =devicectl
+// returns devicectl's error instead of falling back. The install itself is
+// time-bounded, so an unresponsive install service surfaces as an error instead
+// of hanging forever.
 func installIOSApp(udid string, appPath string, isSimulator bool) error {
 	if isSimulator {
 		return installViaSimctl(udid, appPath)
 	}
-
-	installer := strings.ToLower(strings.TrimSpace(os.Getenv("MAESTRO_RUNNER_IOS_INSTALLER")))
-
-	// Default: prefer devicectl, fall back to zipconduit.
-	if installer != "zipconduit" && devicectlAvailable() {
-		if err := installViaDevicectl(udid, appPath); err == nil {
-			return nil
-		} else if installer == "devicectl" {
-			// User explicitly forced devicectl — propagate the error, don't silently fall back.
-			return err
-		} else {
-			logger.Warn("devicectl install failed, falling back to zipconduit: %v", err)
-		}
+	path, err := installOnDevice(udid, appPath)
+	if errors.Is(err, iosinstall.ErrTimeout) && path == iosinstall.GoIOS {
+		return fmt.Errorf("app install: %w (try: xcrun devicectl device install app --device %s %s)", err, udid, appPath)
 	}
-
-	return installViaZipconduit(udid, appPath)
+	if err != nil {
+		return fmt.Errorf("app install: %w", err)
+	}
+	logger.Debug("installed %s on %s with %s", appPath, udid, path)
+	return nil
 }
 
 // installViaSimctl installs on a simulator. Wrapped in a timeout so a stuck
@@ -505,60 +608,6 @@ func installViaSimctl(udid, appPath string) error {
 		return fmt.Errorf("simctl install failed: %w\nOutput: %s", err, out)
 	}
 	return nil
-}
-
-// devicectlAvailable reports whether `xcrun devicectl` works on this host.
-// Requires macOS 14 / Xcode 15+.
-func devicectlAvailable() bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err := exec.CommandContext(ctx, "xcrun", "devicectl", "--version").Run()
-	return err == nil
-}
-
-// installViaDevicectl uses Apple's modern CoreDevice installer.
-// Supported on iOS 17+ real devices; also works on earlier iOS via Xcode 15+.
-func installViaDevicectl(udid, appPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), installTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "xcrun", "devicectl", "device", "install", "app",
-		"--device", udid, appPath).CombinedOutput()
-	if ctx.Err() == context.DeadlineExceeded {
-		return fmt.Errorf("devicectl install timed out after %v", installTimeout)
-	}
-	if err != nil {
-		return fmt.Errorf("devicectl install failed: %w\nOutput: %s", err, string(out))
-	}
-	return nil
-}
-
-// installViaZipconduit uses the go-ios Go-native installer. Kept as a fallback
-// for hosts without devicectl (older macOS / Xcode). Wrapped in a timeout —
-// without it, SendFile can hang indefinitely when the install service accepts
-// the connection but never acks completion (observed on iOS 26 / iPhone 13).
-func installViaZipconduit(udid, appPath string) error {
-	entry, err := goios.GetDevice(udid)
-	if err != nil {
-		return fmt.Errorf("device %s not found: %w", udid, err)
-	}
-	conn, err := zipconduit.New(entry)
-	if err != nil {
-		return fmt.Errorf("failed to connect to device install service: %w", err)
-	}
-
-	done := make(chan error, 1)
-	go func() { done <- conn.SendFile(appPath) }()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			return fmt.Errorf("failed to install app: %w", err)
-		}
-		return nil
-	case <-time.After(installTimeout):
-		return fmt.Errorf("app install timed out after %v (try: xcrun devicectl device install app --device %s %s)",
-			installTimeout, udid, appPath)
-	}
 }
 
 // getSimulatorInfo gets information about an iOS simulator.
@@ -684,9 +733,8 @@ func autoDetectIOSDevices(count int) ([]string, error) {
 				continue
 			}
 			// Skip simulators whose WDA port is already in use
-			port := wdadriver.PortFromUDID(dev.UDID)
-			if isPortInUse(port) {
-				logger.Info("Skipping booted simulator %s: port %d in use", dev.UDID, port)
+			if wdaPortBusy(dev.UDID) {
+				logger.Info("Skipping booted simulator %s: port %d in use", dev.UDID, wdadriver.PortFromUDID(dev.UDID))
 				continue
 			}
 			devices = append(devices, dev.UDID)

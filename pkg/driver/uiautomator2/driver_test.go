@@ -894,8 +894,8 @@ func TestExecuteTapOnPointWithLongPress(t *testing.T) {
 	if len(client.longClickCalls) != 1 {
 		t.Fatalf("expected 1 LongClick call, got %d", len(client.longClickCalls))
 	}
-	if client.longClickCalls[0].Duration != 1000 {
-		t.Errorf("default longPress duration = %d, want 1000", client.longClickCalls[0].Duration)
+	if client.longClickCalls[0].Duration != 3000 {
+		t.Errorf("default longPress duration = %d, want 3000", client.longClickCalls[0].Duration)
 	}
 }
 
@@ -1281,7 +1281,7 @@ func TestExecuteAllStepTypes(t *testing.T) {
 		{"TapOnPointStep", &flow.TapOnPointStep{X: 10, Y: 20}, false},
 		{"AssertVisibleStep", &flow.AssertVisibleStep{Selector: flow.Selector{Text: "btn"}}, true},
 		{"AssertNotVisibleStep", &flow.AssertNotVisibleStep{Selector: flow.Selector{Text: "btn"}}, false}, // Not found = success
-		{"InputTextStep_empty", &flow.InputTextStep{Text: ""}, false}, // types nothing, passes
+		{"InputTextStep_empty", &flow.InputTextStep{Text: ""}, false},                                     // types nothing, passes
 		{"EraseTextStep", &flow.EraseTextStep{Characters: 1}, false},
 		{"HideKeyboardStep", &flow.HideKeyboardStep{}, false},
 		{"InputRandomStep", &flow.InputRandomStep{Length: 5}, true},
@@ -2079,7 +2079,9 @@ func TestCopyTextFromTextError(t *testing.T) {
 	}
 }
 
-func TestCopyTextFromClipboardError(t *testing.T) {
+// copyTextFrom never writes the device clipboard: a set_clipboard call fails
+// the test.
+func TestCopyTextFromLeavesClipboard(t *testing.T) {
 	server := setupMockServer(t, map[string]func(w http.ResponseWriter, r *http.Request){
 		"POST /element": func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, map[string]interface{}{
@@ -2101,8 +2103,8 @@ func TestCopyTextFromClipboardError(t *testing.T) {
 			writeJSON(w, map[string]interface{}{"value": "true"})
 		},
 		"POST /appium/device/set_clipboard": func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusInternalServerError)
-			writeJSON(w, map[string]interface{}{"value": "clipboard error"})
+			t.Error("copyTextFrom wrote the device clipboard")
+			writeJSON(w, map[string]interface{}{"value": nil})
 		},
 	})
 	defer server.Close()
@@ -2113,8 +2115,8 @@ func TestCopyTextFromClipboardError(t *testing.T) {
 	step := &flow.CopyTextFromStep{Selector: flow.Selector{Text: "Label"}}
 	result := driver.Execute(step)
 
-	if result.Success {
-		t.Error("expected failure on SetClipboard error")
+	if !result.Success || result.Data != "Copied text" {
+		t.Errorf("copyTextFrom = %+v, want success with the text", result)
 	}
 }
 

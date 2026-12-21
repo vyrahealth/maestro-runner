@@ -45,6 +45,10 @@ type Driver struct {
 	// settles first (asserts poll on their own and do not).
 	screenMayMove bool
 
+	// settleOff is set by a wait-for-idle timeout of 0: steps no longer wait
+	// for the screen to stop changing (#212).
+	settleOff bool
+
 	// lastTap is where this step tapped; prevTap is where the step before
 	// it did, so inputText can re-tap a field whose focus did not take.
 	lastTap, prevTap *tapAt
@@ -53,9 +57,36 @@ type Driver struct {
 	// changing (a web page still loading).
 	foundLate bool
 
+	// autoAlert answers a system permission prompt ("accept", "dismiss" or
+	// "" to leave it), from the last launchApp's permissions; alertWatchUntil
+	// ends the window after a launch in which every step asks first, and
+	// lastAlertCheck rate-limits the asking (autoalert.go).
+	autoAlert       string
+	alertWatchUntil time.Time
+	lastAlertCheck  time.Time
+	// promptLabels is how this simulator's language words the prompt
+	// buttons, read once, the first time a prompt has no English match;
+	// loadPromptLabels reads it, and tests replace it.
+	promptLabels     core.IOSPromptLabels
+	promptLabelsOnce sync.Once
+	loadPromptLabels func() core.IOSPromptLabels
+	// keyboardMayBeUp is set by a step that may have left the software
+	// keyboard up (core.MayLeaveIOSKeyboardUp) and cleared once the keyboard
+	// is seen gone. Only while it is set does a tap look for the keyboard
+	// first (aimClearOfKeyboard).
+	keyboardMayBeUp bool
+
+	// step is the step Execute is running; a prompt it is aimed at
+	// (`tapOn: "Allow"`) is left to it.
+	step flow.Step
+
 	mu         sync.Mutex
 	stagedApps map[string]stagedApp
 	recording  *simulator.Recording
+	// touch reads the simulator's log for lost touches (touchwatch.go);
+	// retryLostTouch sends a lost tap or long press once more.
+	touch          *touchWatch
+	retryLostTouch bool
 
 	// realDevice is set on a physical iPhone (SetRealDevice): what simctl
 	// does on a simulator goes through the agent or devicectl, or is
@@ -126,8 +157,13 @@ func (d *Driver) SetOptionalFindTimeout(ms int) {
 }
 
 // SetWaitForIdleTimeout implements core.Driver. Settling is the agent's own
-// (screen at rest), so there is nothing to configure.
-func (d *Driver) SetWaitForIdleTimeout(int) error { return nil }
+// (screen at rest), so the only setting is 0, documented as "disabled": it
+// turns the settle off. On a screen that never stops changing (a looping
+// Rive or Lottie view) every settle ran to its cap (#212).
+func (d *Driver) SetWaitForIdleTimeout(ms int) error {
+	d.settleOff = ms <= 0
+	return nil
+}
 
 // SetTypingFrequency implements core.TypingFrequencyConfigurer.
 func (d *Driver) SetTypingFrequency(freq int) error {
@@ -212,9 +248,10 @@ func (d *Driver) GetState() *core.StateSnapshot {
 	return state
 }
 
-// Close releases what the driver holds (staged app copies).
+// Close releases what the driver holds (staged app copies, the log stream).
 func (d *Driver) Close() {
 	d.removeStagedApps()
+	d.stopTouchWatch()
 	d.web.mu.Lock()
 	ready := d.web.ready
 	d.web.mu.Unlock()
@@ -269,9 +306,11 @@ func (d *Driver) WaitsAroundTaps() bool { return true }
 // Execute implements core.Driver.
 func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
+	d.step = step
 	if d.screenMayMove && actsOnScreen(step) && !flow.RepeatTapAfterFirst(step) {
 		d.settle(defaultSettleTimeout)
 	}
+	d.answerAlertsBeforeStep(step)
 	// Asserts and waits between an action and the next one neither settle
 	// nor move the screen, so they leave both records alone: an assert that
 	// passed early on a page still being pushed must not let the next tap
@@ -289,6 +328,14 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	result := d.execute(step)
 	if result == nil {
 		result = core.ErrorResult(fmt.Errorf("no result"), "step produced no result")
+	}
+	if _, launch := step.(*flow.LaunchAppStep); launch && result.Success && d.autoAlert != "" {
+		// The app asks for permissions as it starts: the next steps ask
+		// for a prompt first.
+		d.alertWatchUntil = time.Now().Add(autoAlertLaunchWindow)
+	}
+	if core.MayLeaveIOSKeyboardUp(step, result) {
+		d.keyboardMayBeUp = true
 	}
 	result.Duration = time.Since(start)
 	return result
@@ -376,9 +423,10 @@ func (d *Driver) execute(step flow.Step) *core.CommandResult {
 		return d.assertDarkMode(false)
 	case *flow.AddMediaStep:
 		return d.addMedia(s.Files)
-	case *flow.SetAirplaneModeStep, *flow.ToggleAirplaneModeStep:
-		err := fmt.Errorf("airplane mode is not available on the iOS simulator")
-		return core.ErrorResult(err, err.Error())
+	case *flow.SetAirplaneModeStep:
+		return d.setAirplaneMode(s.Enabled)
+	case *flow.ToggleAirplaneModeStep:
+		return d.toggleAirplaneMode()
 	default:
 		err := fmt.Errorf("%s is not supported by --driver devicelab on iOS", step.Type())
 		return core.ErrorResult(err, err.Error())
@@ -405,7 +453,8 @@ func movesScreen(step flow.Step) bool {
 		*flow.DragAndDropStep, *flow.SwipeStep, *flow.ScrollStep, *flow.ScrollUntilVisibleStep,
 		*flow.BackStep, *flow.PressKeyStep, *flow.InputTextStep, *flow.InputRandomStep,
 		*flow.EraseTextStep, *flow.HideKeyboardStep, *flow.LaunchAppStep, *flow.OpenLinkStep,
-		*flow.OpenBrowserStep, *flow.AcceptAlertStep, *flow.DismissAlertStep, *flow.SetOrientationStep:
+		*flow.OpenBrowserStep, *flow.AcceptAlertStep, *flow.DismissAlertStep, *flow.SetOrientationStep,
+		*flow.SetAirplaneModeStep, *flow.ToggleAirplaneModeStep:
 		return true
 	}
 	return false
@@ -416,6 +465,9 @@ func movesScreen(step flow.Step) bool {
 // error: the next step polls anyway.
 func (d *Driver) settle(timeout time.Duration) {
 	d.waitForWebLoad()
+	if d.settleOff {
+		return
+	}
 	resp, err := d.call("settle", &Args{TimeoutMs: float64(timeout.Milliseconds()), Quiescence: quiescenceMode()})
 	if err == nil {
 		// Settles decided on the tree and frames are the rule; log the rest

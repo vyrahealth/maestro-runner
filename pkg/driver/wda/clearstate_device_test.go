@@ -2,133 +2,81 @@ package wda
 
 import (
 	"errors"
-	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
+	"github.com/devicelab-dev/maestro-runner/pkg/iosinstall"
 )
 
-// fakeDeviceApps replaces devicectl and go-ios for one test and records what was asked of them.
+// fakeDeviceApps replaces iosinstall for one test and records the calls.
 type fakeDeviceApps struct {
 	calls        []string
-	devicectl    bool
 	uninstallErr error
 	installErr   error
+	path         iosinstall.Path
 }
 
 func (f *fakeDeviceApps) install(t *testing.T) {
 	t.Helper()
-	oldAvail, oldRun, oldUn, oldIn := devicectlAvailable, devicectlRun, goiosUninstall, goiosInstall
-	t.Cleanup(func() {
-		devicectlAvailable, devicectlRun, goiosUninstall, goiosInstall = oldAvail, oldRun, oldUn, oldIn
-	})
-	devicectlAvailable = func() bool { return f.devicectl }
-	devicectlRun = func(args ...string) ([]byte, error) {
-		f.calls = append(f.calls, "devicectl "+strings.Join(args, " "))
-		return nil, nil
+	oldUninstall, oldInstall := deviceUninstall, deviceInstall
+	t.Cleanup(func() { deviceUninstall, deviceInstall = oldUninstall, oldInstall })
+	deviceUninstall = func(udid, bundleID string) (iosinstall.Path, error) {
+		f.calls = append(f.calls, "uninstall "+udid+" "+bundleID)
+		return f.path, f.uninstallErr
 	}
-	goiosUninstall = func(udid, bundleID string) error {
-		f.calls = append(f.calls, "go-ios uninstall "+udid+" "+bundleID)
-		return f.uninstallErr
-	}
-	goiosInstall = func(udid, appFile string) error {
-		f.calls = append(f.calls, "go-ios install "+udid+" "+appFile)
-		return f.installErr
+	deviceInstall = func(udid, appFile string) (iosinstall.Path, error) {
+		f.calls = append(f.calls, "install "+udid+" "+appFile)
+		return f.path, f.installErr
 	}
 }
 
-func deviceDriver() *Driver {
-	return &Driver{udid: "UDID-1", appFile: "/builds/app.ipa", info: &core.PlatformInfo{Platform: "ios"}}
+func realDeviceDriver() *Driver {
+	return &Driver{
+		info:    &core.PlatformInfo{Platform: "ios", IsSimulator: false},
+		udid:    "DEVICE-1",
+		appFile: "/apps/App.ipa",
+	}
 }
 
-// Without devicectl (no Xcode on the host), clearState goes through go-ios, uninstall first.
-func TestClearStateOnARealDeviceWithoutXcodeUsesGoIOS(t *testing.T) {
-	f := &fakeDeviceApps{devicectl: false}
+// clearState on a real device uninstalls, then reinstalls, and says which
+// tool did it.
+func TestClearStateOnARealDeviceUninstallsThenReinstalls(t *testing.T) {
+	f := &fakeDeviceApps{path: iosinstall.GoIOS}
 	f.install(t)
-
-	result := deviceDriver().clearAppStateDevice("ai.example.app")
-	if !result.Success {
-		t.Fatalf("clearState failed: %s (%v)", result.Message, result.Error)
+	res := realDeviceDriver().clearAppStateDevice("com.example")
+	if !res.Success {
+		t.Fatalf("clearState failed: %s", res.Message)
 	}
-	want := []string{"go-ios uninstall UDID-1 ai.example.app", "go-ios install UDID-1 /builds/app.ipa"}
-	if !reflect.DeepEqual(f.calls, want) {
-		t.Fatalf("calls = %q, want %q", f.calls, want)
+	want := []string{"uninstall DEVICE-1 com.example", "install DEVICE-1 /apps/App.ipa"}
+	if strings.Join(f.calls, "; ") != strings.Join(want, "; ") {
+		t.Errorf("calls = %v, want %v", f.calls, want)
 	}
-	if !strings.Contains(result.Message, "go-ios") {
-		t.Errorf("the message does not say go-ios did it: %q", result.Message)
+	if !strings.Contains(res.Message, "uninstall with go-ios, reinstall with go-ios") {
+		t.Errorf("message %q should name the tool", res.Message)
 	}
 }
 
-func TestClearStateWithoutXcodeStopsWhenTheUninstallFails(t *testing.T) {
-	f := &fakeDeviceApps{devicectl: false, uninstallErr: errors.New("proxy said no")}
+func TestClearStateStopsWhenTheUninstallFails(t *testing.T) {
+	f := &fakeDeviceApps{path: iosinstall.GoIOS, uninstallErr: errors.New("go-ios uninstall failed: locked")}
 	f.install(t)
-
-	result := deviceDriver().clearAppStateDevice("ai.example.app")
-	if result.Success {
-		t.Fatal("clearState passed although the uninstall failed")
+	res := realDeviceDriver().clearAppStateDevice("com.example")
+	if res.Success || len(f.calls) != 1 {
+		t.Fatalf("success %v after calls %v; want a failure and no install", res.Success, f.calls)
 	}
-	if !strings.Contains(result.Error.Error(), "go-ios uninstall failed: proxy said no") {
-		t.Errorf("error = %v", result.Error)
-	}
-	if len(f.calls) != 1 {
-		t.Errorf("installed after a failed uninstall: %q", f.calls)
+	if !strings.Contains(res.Message, "uninstall") {
+		t.Errorf("message %q should say the uninstall failed", res.Message)
 	}
 }
 
-func TestClearStateWithoutXcodeReportsAFailedInstall(t *testing.T) {
-	f := &fakeDeviceApps{devicectl: false, installErr: errors.New("conduit timed out")}
+func TestClearStateReportsAFailedReinstall(t *testing.T) {
+	f := &fakeDeviceApps{path: iosinstall.Devicectl, installErr: errors.New("devicectl install failed")}
 	f.install(t)
-
-	result := deviceDriver().clearAppStateDevice("ai.example.app")
-	if result.Success {
-		t.Fatal("clearState passed although the install failed")
+	res := realDeviceDriver().clearAppStateDevice("com.example")
+	if res.Success || len(f.calls) != 2 {
+		t.Fatalf("success %v after calls %v; want a failure after both calls", res.Success, f.calls)
 	}
-	if !strings.Contains(result.Error.Error(), "go-ios install failed: conduit timed out") {
-		t.Errorf("error = %v", result.Error)
-	}
-}
-
-// With devicectl the Mac path is unchanged, and go-ios is never touched.
-func TestClearStateWithXcodeStillUsesDevicectl(t *testing.T) {
-	f := &fakeDeviceApps{devicectl: true}
-	f.install(t)
-
-	result := deviceDriver().clearAppStateDevice("ai.example.app")
-	if !result.Success {
-		t.Fatalf("clearState failed: %s (%v)", result.Message, result.Error)
-	}
-	want := []string{
-		"devicectl device uninstall app --device UDID-1 ai.example.app",
-		"devicectl device install app --device UDID-1 /builds/app.ipa",
-	}
-	if !reflect.DeepEqual(f.calls, want) {
-		t.Fatalf("calls = %q, want %q", f.calls, want)
-	}
-}
-
-// A call that never answers is abandoned at the timeout, and its connection is closed, which
-// unblocks the call so its goroutine ends.
-func TestAGoIOSCallThatNeverAnswersIsClosedAtTheTimeout(t *testing.T) {
-	old := goiosAppTimeout
-	goiosAppTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { goiosAppTimeout = old })
-
-	closed := make(chan struct{})
-	returned := make(chan struct{})
-	err := withAppTimeout(func() error {
-		<-closed // blocks like an install service that never answers, until its connection closes
-		close(returned)
-		return errors.New("use of closed network connection")
-	}, func() { close(closed) })
-
-	if err == nil || !strings.Contains(err.Error(), "timed out after") {
-		t.Fatalf("err = %v, want a timeout", err)
-	}
-	select {
-	case <-returned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the abandoned call is still blocked: its connection was not closed")
+	if !strings.Contains(res.Message, "reinstall") {
+		t.Errorf("message %q should say the reinstall failed", res.Message)
 	}
 }
