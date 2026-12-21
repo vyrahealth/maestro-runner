@@ -41,7 +41,7 @@ var systemAlertButtons = []string{"Cancel", "Not Now", "Close", "Later", "Dismis
 // Apple Account prompt, a payment or purchase, deleting or erasing, an update
 // or an install. "allow" keeps the permission prompts ("Allow “Vyra” to use
 // your location?") out: they belong to the permission handling (WDA's alert
-// monitor, MAESTRO_WDA_PERMISSION_ALERTS_ONLY), which knows whether the flow
+// monitor, and alert.go for a flow that answers prompts itself), which knows whether the flow
 // grants them.
 var systemAlertRefusals = []string{
 	"trust", "password", "passcode", "apple id", "apple account", "sign in", "allow",

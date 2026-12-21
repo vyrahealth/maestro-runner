@@ -1461,7 +1461,17 @@ func (d *Driver) findElementByPageSourceOnce(sel flow.Selector) (*core.ElementIn
 	}
 
 	if strictSelectors() {
-		return d.strictMatch(sel, allElements)
+		info, err := d.strictMatch(sel, allElements)
+		if err == nil || !isNotFound(err) {
+			return info, err
+		}
+		if info := d.findOnSystemAlert(sel); info != nil {
+			return info, nil
+		}
+		if d.answerUnnamedPrompt() {
+			return nil, notFound("a permission prompt the flow does not answer was over the app: answered, looking again")
+		}
+		return nil, err
 	}
 	candidates := FilterBySelector(allElements, sel)
 
