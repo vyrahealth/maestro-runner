@@ -71,7 +71,10 @@ Examples:
   maestro-runner --driver appium --appium-url "https://hub.provider.com/wd/hub" --caps cloud.json test flow.yaml
 
   # Custom output directory
-  maestro-runner test --output ./my-reports --flatten flows/`,
+  maestro-runner test --output ./my-reports --flatten flows/
+
+A run checks for a newer release and prints a notice at the end. Set
+MAESTRO_RUNNER_NO_UPDATE_CHECK=1 to skip the check; on CI the notice is not printed.`,
 	Flags: []cli.Flag{
 		// Configuration
 		&cli.StringFlag{
@@ -119,6 +122,11 @@ Examples:
 			Name:  "retry-failed",
 			Usage: "Run only the flows that failed in the previous run (looks for the last report under the same --output directory)",
 		},
+		&cli.BoolFlag{
+			Name:    "pause-on-failure",
+			Usage:   "When a step fails its flow, pause there with the device and app left as they are: print the screen's elements, save a screenshot, run steps on it, then retry the step or continue. Interactive terminals only: ignored with a warning when stdin is not a terminal (CI) and with --parallel or several devices",
+			EnvVars: []string{"MAESTRO_PAUSE_ON_FAILURE"},
+		},
 
 		// Parallelization
 		&cli.IntFlag{
@@ -158,7 +166,7 @@ Examples:
 		// Driver settings
 		&cli.IntFlag{
 			Name:    "wait-for-idle-timeout",
-			Usage:   "Wait for device idle in ms (0 = disabled, default 200)",
+			Usage:   "Wait for device idle in ms (0 = disabled, default 200). On iOS WDA only 0 has an effect: it turns off the settle before each action",
 			Value:   200,
 			EnvVars: []string{"MAESTRO_WAIT_FOR_IDLE_TIMEOUT"},
 		},
@@ -171,6 +179,11 @@ Examples:
 			Name:    "condition-timeout",
 			Usage:   "Fixed timeout in ms for when:/while: condition checks. Unset: as Maestro, 7s less the time since the last step (at least 1s). Override per condition with `timeout:`.",
 			EnvVars: []string{"MAESTRO_CONDITION_TIMEOUT"},
+		},
+		&cli.IntFlag{
+			Name:    "find-timeout",
+			Usage:   "Default timeout in ms to find an element, for steps without their own timeout (unset: the driver default, 17000 on most drivers, as Maestro). Lower it, e.g. 3000, to make a wrong selector fail fast while writing flows. A flow's commandTimeout overrides it.",
+			EnvVars: []string{"MAESTRO_FIND_TIMEOUT"},
 		},
 		&cli.BoolFlag{
 			Name:    "disable-animations",
@@ -562,6 +575,10 @@ type RunConfig struct {
 	ReportFile  string
 	RetryFailed bool // Narrow the selection to flows that failed in the previous run
 	Retries     int  // Run failing flows again, up to this many more times, in the same run
+	// PauseOnFailure pauses a sequential run at a step that fails its flow
+	// and takes commands from the terminal (--pause-on-failure, #246).
+	// Already resolved: false whenever no one could answer the pause.
+	PauseOnFailure bool
 	// ShareHierarchy makes a test run answer `hierarchy` for its device
 	// (see hierarchy_share.go); off for the hierarchy command itself.
 	ShareHierarchy bool
@@ -603,12 +620,15 @@ type RunConfig struct {
 	// Driver settings
 	WaitForIdleTimeout int    // Wait for device idle in ms (0 = disabled, default 200)
 	ConditionTimeout   int    // Default timeout (ms) for when:/while: condition checks (default 1000)
+	FindTimeout        int    // Default element find timeout (ms) for steps without one (0 = driver default)
 	DisableAnimations  bool   // Switch device animations off for the run (--disable-animations / workspace)
 	Insecure           bool   // Skip TLS verification for runScript http.* (--insecure)
 	StepDelay          int    // Pause between top-level steps in ms (0 = none)
 	TypingFrequency    int    // WDA typing frequency in keys/sec (0 = use WDA default of 60)
 	TeamID             string // Apple Development Team ID for WDA code signing
 	WDABundleID        string // Custom WDA bundle identifier
+	WDAURL             string // URL of a WDA that is already running (--wda-url)
+	ReuseWDA           bool   // Keep WDA running between runs and reuse it (--reuse-wda)
 
 	// Emulator/Simulator management
 	StartEmulator     string // AVD name to start (e.g., Pixel_7_API_33)
@@ -696,6 +716,10 @@ func runTest(c *cli.Context) error {
 
 	// Check for updates in background (prints at end)
 	startUpdateCheck()
+
+	// Open the usage event's connection now, in the background, so the send
+	// at the end of the run doesn't pay for it (off with the opt-outs).
+	telemetry.Warm()
 
 	// Helper to get flag value from current or parent context
 	// When run as subcommand, global flags are in parent context
@@ -843,6 +867,7 @@ func runTest(c *cli.Context) error {
 		ReportBaseDir:      reportBaseDir,
 		ReportFile:         reportFile,
 		RetryFailed:        getBool("retry-failed"),
+		PauseOnFailure:     getBool("pause-on-failure"),
 		Retries:            getInt("retries"),
 		ShareHierarchy:     true,
 		Parallel:           parallel,
@@ -865,12 +890,15 @@ func runTest(c *cli.Context) error {
 		NewCommandTimeout:  getInt("new-command-timeout"),
 		WaitForIdleTimeout: getInt("wait-for-idle-timeout"),
 		ConditionTimeout:   getInt("condition-timeout"),
+		FindTimeout:        getInt("find-timeout"),
 		DisableAnimations:  getBool("disable-animations"),
 		Insecure:           getBool("insecure"),
 		StepDelay:          getInt("step-delay"),
 		TypingFrequency:    getInt("typing-frequency"),
 		TeamID:             getString("team-id"),
 		WDABundleID:        getString("wda-bundle-id"),
+		WDAURL:             getString("wda-url"),
+		ReuseWDA:           getBool("reuse-wda"),
 		StartEmulator:      getString("start-emulator"),
 		StartSimulator:     getString("start-simulator"),
 		AutoStartEmulator:  getBool("auto-start-emulator"),
@@ -919,6 +947,13 @@ func runTest(c *cli.Context) error {
 			}
 			// else: keep default 200ms from CLI flag
 		}
+	}
+
+	var pauseWarning string
+	cfg.PauseOnFailure, pauseWarning = resolvePauseOnFailure(cfg.PauseOnFailure, cfg.Parallel, cfg.Devices, stdinIsTerminal())
+	if pauseWarning != "" {
+		printSetupWarning(pauseWarning)
+		logger.Warn("%s", pauseWarning)
 	}
 
 	cfg.TelemetryFlags = setFlagNames(c)
@@ -1016,7 +1051,7 @@ func executeTest(cfg *RunConfig) error {
 	telemetryRun := func(outcome string, devices int) telemetry.Run {
 		return telemetry.Run{
 			Version: Version, Command: "test", FlagNames: cfg.TelemetryFlags,
-			Platform: telemetryPlatform(cfg), Driver: telemetryDriver(cfg), Cloud: cfg.CloudProvider != nil,
+			Platform: telemetryPlatform(cfg), Driver: telemetryDriver(cfg), Cloud: cfg.CloudProvider != nil, AppiumURL: cfg.AppiumURL,
 			Devices: devices, FlowPaths: cfg.TelemetryFlowPaths, Outcome: outcome, Duration: time.Since(started),
 		}
 	}
@@ -1158,11 +1193,8 @@ func executeTest(cfg *RunConfig) error {
 		if !isSimTarget && !anyIOSTargetAvailable(cfg) {
 			return errors.New(noIOSTargetMessage())
 		}
-		if cfg.TeamID == "" && !isSimTarget {
-			return fmt.Errorf("iOS on a real device requires --team-id to code-sign the runner\n" +
-				"Usage: maestro-runner --platform ios --team-id <APPLE_TEAM_ID> test <flow-files>\n" +
-				"Note: --team-id is not required for simulators.\n" +
-				"      `maestro-runner --team-id <ID> doctor` checks it against the accounts Xcode has")
+		if err := checkIOSSigning(cfg, isSimTarget); err != nil {
+			return err
 		}
 		// clearState on iOS uninstalls + reinstalls. On real devices the host
 		// can't reach the installed .app bundle, so --app-file is mandatory.
@@ -1782,6 +1814,7 @@ func executeSingleDevice(cfg *RunConfig, flows []flow.Flow) (*executor.RunResult
 		Env:                cfg.Env,
 		WaitForIdleTimeout: cfg.WaitForIdleTimeout,
 		ConditionTimeout:   cfg.ConditionTimeout,
+		FindTimeout:        cfg.FindTimeout,
 		DisableAnimations:  cfg.DisableAnimations,
 		Insecure:           cfg.Insecure,
 		StepDelay:          cfg.StepDelay,
@@ -1792,6 +1825,7 @@ func executeSingleDevice(cfg *RunConfig, flows []flow.Flow) (*executor.RunResult
 		OnNestedStep:       onNestedStep,
 		OnNestedFlowStart:  onNestedFlowStart,
 		OnFlowEnd:          onFlowEndWithCloud(cfg),
+		Pauser:             failurePauser(cfg, deviceInfo, driverName),
 	})
 
 	notifyCloudRunStart(cfg, len(flows))
@@ -1836,6 +1870,7 @@ func ExecuteFlowWithDriver(driver core.Driver, cfg *RunConfig, f flow.Flow) (*ex
 		Env:                cfg.Env,
 		WaitForIdleTimeout: cfg.WaitForIdleTimeout,
 		ConditionTimeout:   cfg.ConditionTimeout,
+		FindTimeout:        cfg.FindTimeout,
 		DisableAnimations:  cfg.DisableAnimations,
 		Insecure:           cfg.Insecure,
 		StepDelay:          cfg.StepDelay,
@@ -1846,6 +1881,7 @@ func ExecuteFlowWithDriver(driver core.Driver, cfg *RunConfig, f flow.Flow) (*ex
 		OnNestedStep:       onNestedStep,
 		OnNestedFlowStart:  onNestedFlowStart,
 		OnFlowEnd:          onFlowEndWithCloud(cfg),
+		Pauser:             failurePauser(cfg, deviceInfo, driverName),
 	})
 
 	notifyCloudRunStart(cfg, 1)
@@ -2217,6 +2253,7 @@ func executeAppiumSingleSession(cfg *RunConfig, flows []flow.Flow) (*executor.Ru
 		Env:                cfg.Env,
 		WaitForIdleTimeout: cfg.WaitForIdleTimeout,
 		ConditionTimeout:   cfg.ConditionTimeout,
+		FindTimeout:        cfg.FindTimeout,
 		DisableAnimations:  cfg.DisableAnimations,
 		Insecure:           cfg.Insecure,
 		StepDelay:          cfg.StepDelay,
@@ -2227,6 +2264,7 @@ func executeAppiumSingleSession(cfg *RunConfig, flows []flow.Flow) (*executor.Ru
 		OnNestedStep:       onNestedStep,
 		OnNestedFlowStart:  onNestedFlowStart,
 		OnFlowEnd:          onFlowEndWithCloud(cfg),
+		Pauser:             failurePauser(cfg, deviceInfo, "appium"),
 	})
 
 	notifyCloudRunStart(cfg, len(flows))
@@ -2365,8 +2403,10 @@ func printSetupWarning(msg string) {
 // createAppiumDriver creates a driver that connects to an external Appium server.
 // Uses capabilities from --caps file, with CLI flags taking precedence.
 func createAppiumDriver(cfg *RunConfig) (core.Driver, func(), error) {
-	printSetupStep(fmt.Sprintf("Connecting to Appium server: %s", cfg.AppiumURL))
-	logger.Info("Creating Appium driver, server URL: %s", cfg.AppiumURL)
+	// A cloud hub's URL carries the account's access key (Sauce Labs:
+	// https://user:key@ondemand...); the console and the log get it without.
+	printSetupStep(fmt.Sprintf("Connecting to Appium server: %s", redactURL(cfg.AppiumURL)))
+	logger.Info("Creating Appium driver, server URL: %s", redactURL(cfg.AppiumURL))
 
 	// Start with capabilities from file (or empty map)
 	caps := cfg.Capabilities
@@ -2433,6 +2473,7 @@ func createAppiumDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	info := driver.GetPlatformInfo()
 	logger.Info("Appium session created successfully: %s", info.DeviceID)
 	driver.SetAppInfo(resolveAppiumAppVersion(cfg, info))
+	driver.SetAppFile(cfg.AppFile)
 
 	// Build the provider chain: detected cloud provider (if any) + the session
 	// exporter (if --appium-session-file is set). Composite runs them all, so a
@@ -2503,9 +2544,8 @@ func isPortInUse(port uint16) bool {
 func checkDeviceAvailable(deviceID, platform string) error {
 	if platform == "ios" {
 		// Check iOS device/simulator availability via port
-		port := wdadriver.PortFromUDID(deviceID)
-		if !wdadriver.ExternalForward() && !wdadriver.AttachExisting() && isPortInUse(port) {
-			return fmt.Errorf("device is in use (port %d already bound)", port)
+		if wdaPortBusy(deviceID) {
+			return fmt.Errorf("device is in use (port %d already bound)", wdadriver.PortFromUDID(deviceID))
 		}
 	} else {
 		// Check Android device availability via socket
@@ -3111,6 +3151,7 @@ func createParallelRunner(cfg *RunConfig, workers []executor.DeviceWorker, platf
 		Env:                cfg.Env,
 		WaitForIdleTimeout: cfg.WaitForIdleTimeout,
 		ConditionTimeout:   cfg.ConditionTimeout,
+		FindTimeout:        cfg.FindTimeout,
 		DisableAnimations:  cfg.DisableAnimations,
 		Insecure:           cfg.Insecure,
 		StepDelay:          cfg.StepDelay,
@@ -3220,6 +3261,31 @@ func resolveVideoMode(video string, record bool) string {
 		return videoAlways
 	}
 	return videoNever
+}
+
+// checkIOSSigning checks what a direct iOS driver needs to sign its runner. A
+// real device needs --team-id. Driving a running WDA (--wda-url) signs
+// nothing, since whatever started that WDA signed it. It needs exactly one
+// device named: auto-detection skips a device whose WDA port is bound, which
+// that WDA may bind, and one URL is one WDA, which drives one device.
+func checkIOSSigning(cfg *RunConfig, isSimTarget bool) error {
+	if wdaURL(cfg) != "" {
+		switch len(cfg.Devices) {
+		case 0:
+			return errors.New("--wda-url needs the device named with --device <UDID>")
+		case 1:
+			return nil
+		default:
+			return errors.New("--wda-url drives one WebDriverAgent, so it takes one --device")
+		}
+	}
+	if cfg.TeamID == "" && !isSimTarget {
+		return fmt.Errorf("iOS on a real device requires --team-id to code-sign the runner\n" +
+			"Usage: maestro-runner --platform ios --team-id <APPLE_TEAM_ID> test <flow-files>\n" +
+			"Note: --team-id is not required for simulators.\n" +
+			"      `maestro-runner --team-id <ID> doctor` checks it against the accounts Xcode has")
+	}
+	return nil
 }
 
 // anyIOSTargetAvailable reports whether there is any iOS device to run on: one

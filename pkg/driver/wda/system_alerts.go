@@ -41,7 +41,7 @@ var systemAlertButtons = []string{"Cancel", "Not Now", "Close", "Later", "Dismis
 // Apple Account prompt, a payment or purchase, deleting or erasing, an update
 // or an install. "allow" keeps the permission prompts ("Allow “Vyra” to use
 // your location?") out: they belong to the permission handling (WDA's alert
-// monitor, MAESTRO_WDA_PERMISSION_ALERTS_ONLY), which knows whether the flow
+// monitor, and alert.go for a flow that answers prompts itself), which knows whether the flow
 // grants them.
 var systemAlertRefusals = []string{
 	"trust", "password", "passcode", "apple id", "apple account", "sign in", "allow",
@@ -121,7 +121,7 @@ func (d *Driver) DismissSystemAlert() (*core.SystemAlert, error) {
 	if err != nil {
 		return nil, fmt.Errorf("could not read the system alert: %w", err)
 	}
-	alert := &core.SystemAlert{Title: firstLine(text), Text: text}
+	alert := &core.SystemAlert{Title: alertTitle(text), Text: text}
 	alert.Buttons, err = d.client.AlertButtons()
 	if isNoAlert(err) {
 		return nil, nil // it went away between the two reads
@@ -164,7 +164,7 @@ func (d *Driver) tapSystemAlertButton(alert *core.SystemAlert, button string) (*
 	if err != nil {
 		return alert, fmt.Errorf("could not read the system alert again: %w", err)
 	}
-	if now := firstLine(text); now != alert.Title {
+	if now := alertTitle(text); now != alert.Title {
 		logger.Debug("system alert %q changed to %q before it could be dismissed", alert.Title, now)
 		return nil, nil
 	}
@@ -237,11 +237,11 @@ func isNoAlert(err error) bool {
 		return false
 	}
 	m := err.Error()
-	return strings.Contains(m, "no such alert") || strings.Contains(m, "when one was not open")
+	return strings.Contains(m, "no such alert") || strings.Contains(m, "no system alert text") || strings.Contains(m, "when one was not open")
 }
 
-// firstLine is an alert's title: WDA gives its texts a line each, title first.
-func firstLine(text string) string {
+// alertTitle is an alert's title: WDA gives its texts a line each, title first.
+func alertTitle(text string) string {
 	line, _, _ := strings.Cut(text, "\n")
 	return strings.TrimSpace(line)
 }

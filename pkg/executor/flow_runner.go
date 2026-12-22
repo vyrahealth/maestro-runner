@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,8 +34,9 @@ type FlowRunner struct {
 	stepsFailed  int
 	stepsSkipped int
 
-	// Set when a runFlow's when: skipped it; markInteraction consumes it
-	runFlowSkipped bool
+	// Set when a runFlow's or runScript's when: skipped it; markInteraction
+	// consumes it
+	conditionSkipped bool
 	// Sub-command tracking for compound steps (runFlow, repeat, retry)
 	subCommands []report.Command
 	// nestedArtifactSeq numbers failure artifacts captured for nested steps
@@ -108,9 +110,10 @@ func (fr *FlowRunner) Run() FlowResult {
 		fr.script.SetVariable(k, fr.script.ExpandVariables(v))
 	}
 
-	// Apply commandTimeout if specified - overrides driver's default find timeout
-	if fr.flow.Config.CommandTimeout > 0 {
-		fr.driver.SetFindTimeout(fr.flow.Config.CommandTimeout)
+	// Default find timeout: the flow's commandTimeout, else --find-timeout,
+	// else the driver's own default (left untouched).
+	if findTimeout := effectiveFindTimeout(fr.flow.Config.CommandTimeout, fr.config.FindTimeout); findTimeout > 0 {
+		fr.driver.SetFindTimeout(findTimeout)
 	}
 
 	// Apply the global condition-check timeout for when:/while: checks. 0 keeps
@@ -242,7 +245,7 @@ func (fr *FlowRunner) Run() FlowResult {
 	if len(fr.flow.Config.OnFlowStart) > 0 {
 		for _, step := range fr.flow.Config.OnFlowStart {
 			result := fr.executeNestedStep(step)
-			if !result.Success && !step.IsOptional() {
+			if !result.Success && !optionalFailure(step, result) {
 				// onFlowStart failed - fail the flow
 				errMsg := fmt.Sprintf("onFlowStart failed: %v", result.Error)
 				flowStatus = report.StatusFailed
@@ -288,45 +291,22 @@ func (fr *FlowRunner) Run() FlowResult {
 			break
 		}
 
-		// Describe before executing: expansion rewrites the step in place, and
-		// the description is what the console shows.
-		describe, desc := fr.stepNames(step)
+		// Counts before the step, for a retry from a pause to start again from.
+		passedBefore, failedBefore, skippedBefore := fr.stepsPassed, fr.stepsFailed, fr.stepsSkipped
 
-		// Execute step
-		stepStatus, stepError, stepDuration := fr.executeStep(i, step)
+		stepStatus, stepError, desc, optionalFailed := fr.runTopLevelStep(i, step)
 
-		// The report described the step before the run, with every ${NAME}
-		// as written; give it the flow values that are known now.
-		if describe != step.Describe() {
-			fr.flowWriter.CommandYAML(i, describe)
-		}
-
-		// Notify step complete
-		if fr.config.OnStepComplete != nil {
-			fr.config.OnStepComplete(i, desc, stepStatus == report.StatusPassed, stepDuration, stepError)
-		}
-
-		// Track step counts (compound steps like runFlow/repeat/retry don't count themselves,
-		// their sub-steps are counted individually in executeNestedStep)
-		isCompoundStep := false
-		switch step.(type) {
-		case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
-			isCompoundStep = true
-		}
-		if !isCompoundStep {
-			switch stepStatus {
-			case report.StatusPassed:
-				fr.stepsPassed++
-			case report.StatusFailed:
-				fr.stepsFailed++
-			case report.StatusSkipped:
-				fr.stepsSkipped++
-			}
+		// --pause-on-failure (#246): a failure that would fail the flow waits
+		// here, with the device as it left it, and may be run again.
+		for attempt := 1; stepStatus == report.StatusFailed && !optionalFailed &&
+			fr.pauseOnFailure(i, desc, stepError, attempt); attempt++ {
+			fr.stepsPassed, fr.stepsFailed, fr.stepsSkipped = passedBefore, failedBefore, skippedBefore
+			stepStatus, stepError, desc, optionalFailed = fr.runTopLevelStep(i, step)
 		}
 
 		// Handle step result
 		if stepStatus == report.StatusFailed {
-			if step.IsOptional() {
+			if optionalFailed {
 				// Optional step failure doesn't fail flow
 				continue
 			}
@@ -410,6 +390,48 @@ func (fr *FlowRunner) Run() FlowResult {
 	}
 }
 
+// runTopLevelStep runs the flow's step idx, reports it and counts it. It
+// returns the step's status and error, its title as the console shows it, and
+// whether a failure lets the flow go on because the step is optional.
+func (fr *FlowRunner) runTopLevelStep(idx int, step flow.Step) (report.Status, string, string, bool) {
+	// Describe before executing: expansion rewrites the step in place, and
+	// the description is what the console shows.
+	describe, desc := fr.stepNames(step)
+
+	// Execute step
+	stepStatus, stepError, stepDuration, optionalFailed := fr.executeStep(idx, step)
+
+	// The report described the step before the run, with every ${NAME}
+	// as written; give it the flow values that are known now.
+	if describe != step.Describe() {
+		fr.flowWriter.CommandYAML(idx, describe)
+	}
+
+	// Notify step complete
+	if fr.config.OnStepComplete != nil {
+		fr.config.OnStepComplete(idx, desc, stepStatus == report.StatusPassed, stepDuration, stepError)
+	}
+
+	// Track step counts (compound steps like runFlow/repeat/retry don't count themselves,
+	// their sub-steps are counted individually in executeNestedStep)
+	isCompoundStep := false
+	switch step.(type) {
+	case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
+		isCompoundStep = true
+	}
+	if !isCompoundStep {
+		switch stepStatus {
+		case report.StatusPassed:
+			fr.stepsPassed++
+		case report.StatusFailed:
+			fr.stepsFailed++
+		case report.StatusSkipped:
+			fr.stepsSkipped++
+		}
+	}
+	return stepStatus, stepError, desc, optionalFailed
+}
+
 // runFlowCompleteHooks runs the flow's onFlowComplete steps and returns why
 // they failed, or "" when they passed. Maestro runs the hook through
 // executeCommands (Orchestra.kt:237-256), which stops at the first failing
@@ -417,7 +439,7 @@ func (fr *FlowRunner) Run() FlowResult {
 func (fr *FlowRunner) runFlowCompleteHooks() string {
 	for _, step := range fr.flow.Config.OnFlowComplete {
 		result := fr.executeNestedStep(step)
-		if !result.Success && !step.IsOptional() {
+		if !result.Success && !optionalFailure(step, result) {
 			errMsg := fmt.Sprintf("onFlowComplete failed: %v", result.Error)
 			logger.Warn("%s", errMsg)
 			return errMsg
@@ -426,15 +448,38 @@ func (fr *FlowRunner) runFlowCompleteHooks() string {
 	return ""
 }
 
-// dispatchStep runs a top-level step with the handler for its kind.
-func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.CommandArtifacts) *core.CommandResult {
+// expressionError is a ${...} that threw. Unlike a command's own failure, it
+// fails the flow even when the step is optional: Maestro turns only a
+// MaestroException into a warning, not a JsEvaluationException.
+type expressionError struct{ error }
+
+func (e expressionError) Unwrap() error { return e.error }
+
+// expressionFailed is the result of a step whose ${...} threw: the step fails
+// with the JavaScript error and does not run, as in Maestro.
+func expressionFailed(err error) *core.CommandResult {
+	err = expressionError{err}
+	return &core.CommandResult{Success: false, Error: err, Message: err.Error()}
+}
+
+// optionalFailure reports whether a failed step lets its flow go on because
+// it is optional. One whose ${...} threw does not (see expressionError).
+func optionalFailure(step flow.Step, result *core.CommandResult) bool {
+	return step.IsOptional() && !errors.As(result.Error, new(expressionError))
+}
+
+// runStep routes an expanded step to its handler. A takeScreenshot puts the
+// picture it saved in artifacts.
+func (fr *FlowRunner) runStep(idx int, step flow.Step, artifacts *report.CommandArtifacts) *core.CommandResult {
+	// Execute step - route to appropriate handler
 	var result *core.CommandResult
+
 	switch s := step.(type) {
 	// JS/Scripting steps - handled by ScriptEngine
 	case *flow.DefineVariablesStep:
 		result = fr.script.ExecuteDefineVariables(s)
 	case *flow.RunScriptStep:
-		result = fr.script.ExecuteRunScript(s)
+		result = fr.executeRunScript(s)
 	case *flow.RunShellStep:
 		result = fr.executeRunShell(s)
 	case *flow.EvalScriptStep:
@@ -457,7 +502,7 @@ func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.Co
 		result = fr.executeRunFlow(s)
 
 	// App lifecycle steps - inject flow's appId/url if not specified.
-	// ExpandStep above runs BEFORE the config copy, so any ${VAR} in the
+	// executeStep's ExpandStep runs BEFORE the config copy, so any ${VAR} in the
 	// flow's top-level `appId:` would otherwise leak through unexpanded.
 	// Re-expand after the copy so CLI -e variables substitute correctly.
 	case *flow.LaunchAppStep:
@@ -505,7 +550,6 @@ func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.Co
 
 	// RunBrowserScript - execute JS file in browser, store output variable
 	case *flow.RunBrowserScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -515,7 +559,6 @@ func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.Co
 
 	// EvalWebViewScript - execute JS in mobile WebView, store output variable
 	case *flow.EvalWebViewScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -525,7 +568,6 @@ func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.Co
 
 	// RunWebViewScript - execute JS file in mobile WebView, store output variable
 	case *flow.RunWebViewScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -562,7 +604,6 @@ func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.Co
 
 	// CopyTextFrom - delegate to driver and sync copied text to script engine
 	case *flow.CopyTextFromStep:
-		fr.script.ExpandStep(step) // Expand variables in selector
 		result = fr.driver.Execute(step)
 		if result.Success && result.Data != nil {
 			if text, ok := result.Data.(string); ok {
@@ -612,12 +653,13 @@ func (fr *FlowRunner) dispatchStep(idx int, step flow.Step, artifacts *report.Co
 }
 
 // executeStep executes a single step and updates the report.
-// Returns status, error message, and duration in milliseconds.
-func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, string, int64) {
+// Returns status, error message, duration in milliseconds, and whether a
+// failure lets the flow go on because the step is optional (optionalFailure).
+func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, string, int64, bool) {
 	stepStart := time.Now()
 	defer fr.markInteraction(step)
 
-	logger.Debug("Executing step %d: %s", idx, step.Describe())
+	logger.Debug("Executing step %d: %s", idx, fr.maskTypedName(step, step.Describe()))
 
 	// Mark step as started
 	fr.flowWriter.CommandStart(idx)
@@ -628,7 +670,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		if info := fr.driver.GetPlatformInfo(); info != nil && !strings.EqualFold(info.Platform, gate) {
 			logger.Debug("Skipping step %d: platform gate %q != driver platform %q", idx, gate, info.Platform)
 			fr.flowWriter.CommandEnd(idx, report.StatusSkipped, nil, nil, report.CommandArtifacts{})
-			return report.StatusSkipped, "", time.Since(stepStart).Milliseconds()
+			return report.StatusSkipped, "", time.Since(stepStart).Milliseconds(), false
 		}
 	}
 
@@ -642,24 +684,29 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		artifacts = fr.captureArtifacts(idx, "before", false)
 	}
 
+	// Expand variables in a copy: the flow keeps the ${...} template for the
+	// next time this step runs (a count: rerun reuses the parsed flow). A
+	// ${...} that throws fails the step and nothing runs, as in Maestro.
+	//
 	// Named before expansion, as the report shows steps, so a value from
 	// outside the flow (-e, --env-file) never reaches the systemAlerts record.
 	desc, _ := fr.stepNames(step)
-
-	// Expand variables in a copy: the flow keeps the ${...} template for the
-	// next time this step runs (a count: rerun reuses the parsed flow).
 	step = cloneForRun(step)
-	fr.script.ExpandStep(step)
-
-	// Execute step - route to appropriate handler
-	result := fr.dispatchStep(idx, step, &artifacts)
-	// A step that failed to find its element runs once more when a system
-	// alert covering the app was dismissed, and its error names one that was
-	// left alone (MAESTRO_WDA_DISMISS_SYSTEM_ALERTS). The report has the
-	// dismissal on command idx already.
-	result, alertNote, _ := fr.afterFailedLookup(step, desc, idx, result, func() *core.CommandResult {
-		return fr.dispatchStep(idx, step, &artifacts)
-	})
+	var result *core.CommandResult
+	alertNote := ""
+	if err := fr.script.ExpandStep(step); err != nil {
+		result = expressionFailed(err)
+	} else {
+		result = fr.runStep(idx, step, &artifacts)
+		// A step that failed to find its element runs once more when a system
+		// alert covering the app was dismissed, and its error names one that was
+		// left alone (MAESTRO_WDA_DISMISS_SYSTEM_ALERTS). The report has the
+		// dismissal on command idx already.
+		result, alertNote, _ = fr.afterFailedLookup(step, desc, idx, result, func() *core.CommandResult {
+			return fr.runStep(idx, step, &artifacts)
+		})
+	}
+	result = fr.maskTypedResult(step, result)
 
 	stepDuration := time.Since(stepStart).Milliseconds()
 
@@ -670,7 +717,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 
 	if result.Success {
 		status = report.StatusPassed
-		logger.Debug("Step %d completed successfully (%dms): %s", idx, stepDuration, step.Describe())
+		logger.Debug("Step %d completed successfully (%dms): %s", idx, stepDuration, fr.maskTypedName(step, step.Describe()))
 	} else {
 		status = report.StatusFailed
 		errorInfo = commandResultToError(result)
@@ -697,7 +744,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 				}
 			}
 		}
-		logger.Error("Step %d failed (%dms): %s - Error: %s", idx, stepDuration, step.Describe(), errorMsg)
+		logger.Error("Step %d failed (%dms): %s - Error: %s", idx, stepDuration, fr.maskTypedName(step, step.Describe()), errorMsg)
 	}
 
 	// Capture after screenshot (on failure or always). The view hierarchy is
@@ -732,7 +779,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		fr.flowWriter.CommandEnd(idx, status, element, errorInfo, artifacts)
 	}
 
-	return status, errorMsg, stepDuration
+	return status, errorMsg, stepDuration, !result.Success && optionalFailure(step, result)
 }
 
 func (fr *FlowRunner) executeTakeScreenshot(
@@ -932,6 +979,14 @@ func (fr *FlowRunner) executeAssertScreenshot(step *flow.AssertScreenshotStep, c
 		}
 		err = fmt.Errorf("compare screenshot with %q: %w", referencePath, err)
 		msg := err.Error()
+		if errors.Is(err, core.ErrScreenshotSizeMismatch) && step.CropOn == nil {
+			// A whole-screen baseline only changes size with the screen: it
+			// was recorded on another device, simulator or display scale.
+			msg += " — the baseline was recorded on a screen of another size" +
+				" (a different device, simulator or display scale); re-record it" +
+				" on this device with --update-screenshots, or keep one baseline" +
+				" per device"
+		}
 		if step.CropOn != nil {
 			// A cropped baseline is only ever as stable as the element's
 			// rendered size, so name that cause rather than leaving the user to
@@ -1157,8 +1212,14 @@ func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
 		// (in-place expansion would replace the template after iteration 1).
 		if hasWhile {
 			whileCond := step.While
-			fr.script.ExpandCondition(&whileCond)
-			if !fr.script.CheckCondition(fr.ctx, whileCond, fr.driver) {
+			if err := fr.script.ExpandCondition(&whileCond); err != nil {
+				return expressionFailed(err)
+			}
+			met, err := fr.script.CheckCondition(fr.ctx, whileCond, fr.driver)
+			if err != nil {
+				return expressionFailed(err)
+			}
+			if !met {
 				break // Condition no longer met
 			}
 		}
@@ -1166,7 +1227,7 @@ func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
 		// Execute nested steps
 		for _, nestedStep := range step.Steps {
 			result := fr.executeNestedStep(nestedStep)
-			if !result.Success && !nestedStep.IsOptional() {
+			if !result.Success && !optionalFailure(nestedStep, result) {
 				return result
 			}
 		}
@@ -1233,7 +1294,11 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 	attempts := fr.retryAttempts(step.MaxRetries)
 
 	// Apply env variables with restore
-	defer fr.script.withEnvVars(step.Env)()
+	restore, err := fr.script.withEnvVars(step.Env)
+	defer restore()
+	if err != nil {
+		return expressionFailed(err)
+	}
 
 	// If file is specified, load and execute that flow
 	if step.File != "" && len(step.Steps) == 0 {
@@ -1263,7 +1328,7 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 		success := true
 		for _, nestedStep := range step.Steps {
 			result := fr.executeNestedStep(nestedStep)
-			if !result.Success && !nestedStep.IsOptional() {
+			if !result.Success && !optionalFailure(nestedStep, result) {
 				lastErr = result.Error
 				success = false
 				break
@@ -1281,16 +1346,39 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 	return retryExhausted(lastErr, attempts)
 }
 
+// executeRunScript runs a runScript step unless its when: condition is false,
+// as Maestro does: an unmet condition skips the script.
+func (fr *FlowRunner) executeRunScript(step *flow.RunScriptStep) *core.CommandResult {
+	if step.When != nil {
+		met, err := fr.script.CheckCondition(fr.ctx, *step.When, fr.driver)
+		if err != nil {
+			return expressionFailed(err)
+		}
+		if !met {
+			fr.conditionSkipped = true
+			return &core.CommandResult{
+				Success: true,
+				Message: "Skipped (when condition not met)",
+			}
+		}
+	}
+	return fr.script.ExecuteRunScript(step)
+}
+
 // executeRunFlow handles runFlow step execution.
 func (fr *FlowRunner) executeRunFlow(step *flow.RunFlowStep) *core.CommandResult {
 	// Check when condition. When false, prefer the else branch over skipping
 	// if one was provided.
 	if step.When != nil {
-		if !fr.script.CheckCondition(fr.ctx, *step.When, fr.driver) {
+		met, err := fr.script.CheckCondition(fr.ctx, *step.When, fr.driver)
+		if err != nil {
+			return expressionFailed(err)
+		}
+		if !met {
 			if step.ElseFile != "" || len(step.ElseSteps) > 0 {
 				return fr.executeRunFlowElse(step)
 			}
-			fr.runFlowSkipped = true
+			fr.conditionSkipped = true
 			return &core.CommandResult{
 				Success: true,
 				Message: "Skipped (when condition not met)",
@@ -1325,7 +1413,11 @@ func (fr *FlowRunner) executeRunFlow(step *flow.RunFlowStep) *core.CommandResult
 	defer func() { fr.depth-- }()
 
 	// Apply env variables with restore
-	defer fr.script.withEnvVars(step.Env)()
+	restore, err := fr.script.withEnvVars(step.Env)
+	defer restore()
+	if err != nil {
+		return expressionFailed(err)
+	}
 
 	// Format timeout limit for error messages
 	timeoutLimit := ""
@@ -1347,7 +1439,7 @@ func (fr *FlowRunner) executeRunFlow(step *flow.RunFlowStep) *core.CommandResult
 			}
 			lastStep = nestedStep.Describe()
 			result := fr.executeNestedStep(nestedStep)
-			if !result.Success && !nestedStep.IsOptional() {
+			if !result.Success && !optionalFailure(nestedStep, result) {
 				return fr.wrapRunFlowTimeout(result, step, lastStep, timeoutLimit)
 			}
 		}
@@ -1412,7 +1504,11 @@ func (fr *FlowRunner) executeRunFlowElse(step *flow.RunFlowStep) *core.CommandRe
 	fr.depth++
 	defer func() { fr.depth-- }()
 
-	defer fr.script.withEnvVars(step.Env)()
+	restore, err := fr.script.withEnvVars(step.Env)
+	defer restore()
+	if err != nil {
+		return expressionFailed(err)
+	}
 
 	timeoutLimit := ""
 	if step.TimeoutMs > 0 {
@@ -1433,7 +1529,7 @@ func (fr *FlowRunner) executeRunFlowElse(step *flow.RunFlowStep) *core.CommandRe
 			}
 			lastStep = nestedStep.Describe()
 			result := fr.executeNestedStep(nestedStep)
-			if !result.Success && !nestedStep.IsOptional() {
+			if !result.Success && !optionalFailure(nestedStep, result) {
 				return fr.wrapRunFlowTimeout(result, step, lastStep, timeoutLimit)
 			}
 		}
@@ -1547,14 +1643,14 @@ func (fr *FlowRunner) executePasteText(step *flow.PasteTextStep) *core.CommandRe
 	return result
 }
 
-// dispatchNestedStep runs a nested step with the handler for its kind.
-func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
+// runNestedStep routes an expanded nested step to its handler.
+func (fr *FlowRunner) runNestedStep(step flow.Step) *core.CommandResult {
 	var result *core.CommandResult
 	switch s := step.(type) {
 	case *flow.DefineVariablesStep:
 		result = fr.script.ExecuteDefineVariables(s)
 	case *flow.RunScriptStep:
-		result = fr.script.ExecuteRunScript(s)
+		result = fr.executeRunScript(s)
 	case *flow.EvalScriptStep:
 		result = fr.script.ExecuteEvalScript(s)
 	case *flow.AssertTrueStep:
@@ -1566,7 +1662,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 	case *flow.RetryStep:
 		result = fr.executeRetry(s)
 	case *flow.RunFlowStep:
-		fr.script.ExpandStep(step)
 		result = fr.executeRunFlow(s)
 
 	// App lifecycle steps - inject flow's appId if not specified.
@@ -1576,40 +1671,37 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 		if s.AppID == "" {
 			s.AppID = fr.flow.Config.EffectiveAppID()
 		}
-		fr.script.ExpandStep(step)
+		s.AppID = fr.script.ExpandVariables(s.AppID)
 		result = fr.driver.Execute(step)
 	case *flow.StopAppStep:
 		if s.AppID == "" {
 			s.AppID = fr.flow.Config.EffectiveAppID()
 		}
-		fr.script.ExpandStep(step)
+		s.AppID = fr.script.ExpandVariables(s.AppID)
 		result = fr.driver.Execute(step)
 	case *flow.KillAppStep:
 		if s.AppID == "" {
 			s.AppID = fr.flow.Config.EffectiveAppID()
 		}
-		fr.script.ExpandStep(step)
+		s.AppID = fr.script.ExpandVariables(s.AppID)
 		result = fr.driver.Execute(step)
 	case *flow.SetPermissionsStep:
 		if s.AppID == "" {
 			s.AppID = fr.flow.Config.EffectiveAppID()
 		}
-		fr.script.ExpandStep(step)
+		s.AppID = fr.script.ExpandVariables(s.AppID)
 		result = fr.driver.Execute(step)
 	case *flow.ClearStateStep:
 		if s.AppID == "" {
 			s.AppID = fr.flow.Config.EffectiveAppID()
 		}
-		fr.script.ExpandStep(step)
+		s.AppID = fr.script.ExpandVariables(s.AppID)
 		result = fr.driver.Execute(step)
 	case *flow.TakeScreenshotStep:
-		fr.script.ExpandStep(step)
 		result, _ = fr.executeTakeScreenshot(s, len(fr.subCommands))
 	case *flow.AssertScreenshotStep:
-		fr.script.ExpandStep(step)
 		result = fr.executeAssertScreenshot(s, -1)
 	case *flow.EvalBrowserScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1617,7 +1709,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.RunBrowserScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1625,7 +1716,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.EvalWebViewScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1633,7 +1723,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.RunWebViewScriptStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1641,7 +1730,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.GetConsoleLogsStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1649,7 +1737,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.GetCookiesStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1657,7 +1744,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.WaitForRequestStep:
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		if result.Success && s.Output != "" {
 			if val, ok := result.Data.(string); ok {
@@ -1669,17 +1755,12 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 	// reached the driver and failed as unsupported (#174), and a pasteText
 	// pasted the device clipboard instead of the text copyTextFrom saved.
 	case *flow.RunShellStep:
-		fr.script.ExpandStep(step)
 		result = fr.executeRunShell(s)
 	case *flow.SetClipboardStep:
-		fr.script.ExpandStep(step)
 		result = fr.executeSetClipboard(s)
 	case *flow.PasteTextStep:
-		fr.script.ExpandStep(step)
 		result = fr.executePasteText(s)
 	case *flow.CopyTextFromStep:
-		// Expand variables before driver execution
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 		// Sync copied text to script engine
 		if result.Success && result.Data != nil {
@@ -1688,7 +1769,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 			}
 		}
 	case *flow.TapOnStep, *flow.DoubleTapOnStep, *flow.LongPressOnStep:
-		fr.script.ExpandStep(step)
 		opts, _ := extractTapOptions(step)
 		result = fr.executeTapWithOptions(step, opts)
 
@@ -1696,8 +1776,6 @@ func (fr *FlowRunner) dispatchNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.executeWait(s)
 
 	default:
-		// Expand variables before driver execution
-		fr.script.ExpandStep(step)
 		result = fr.driver.Execute(step)
 	}
 	return result
@@ -1726,12 +1804,21 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		fr.subCommands = nil
 	}
 
-	result = fr.dispatchNestedStep(step)
-	// As in executeStep. The note goes on the error, which is what a nested
-	// step's report entry and console line show.
-	result, alertNote, dismissal := fr.afterFailedLookup(step, describe, -1, result, func() *core.CommandResult {
-		return fr.dispatchNestedStep(step)
-	})
+	alertNote := ""
+	var dismissal *report.SystemAlert
+	// Expand once, before the handler, as executeStep does: a ${...} that
+	// throws fails the step and nothing runs.
+	if err := fr.script.ExpandStep(step); err != nil {
+		result = expressionFailed(err)
+	} else {
+		result = fr.runNestedStep(step)
+		// As in executeStep. The note goes on the error, which is what a nested
+		// step's report entry and console line show.
+		result, alertNote, dismissal = fr.afterFailedLookup(step, describe, -1, result, func() *core.CommandResult {
+			return fr.runNestedStep(step)
+		})
+	}
+	result = fr.maskTypedResult(step, result)
 	unnoted := result
 	result = withSystemAlertNote(result, alertNote)
 
@@ -1843,7 +1930,11 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 	defer func() { fr.script.flowDir = prevDir }()
 
 	// Apply sub-flow env
-	defer fr.script.withEnvVars(subFlow.Config.Env)()
+	restore, err := fr.script.withEnvVars(subFlow.Config.Env)
+	defer restore()
+	if err != nil {
+		return expressionFailed(err)
+	}
 
 	// Execute steps
 	var lastStepDesc string
@@ -1859,7 +1950,7 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 				Message: msg,
 			}
 		}
-		lastStepDesc = step.Describe()
+		lastStepDesc = fr.maskTypedName(step, step.Describe())
 
 		// Inject subflow's appId/url into app lifecycle steps (same as executeStep does for main flow)
 		switch s := step.(type) {
@@ -1882,7 +1973,7 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 		}
 
 		result := fr.executeNestedStep(step)
-		if !result.Success && !step.IsOptional() {
+		if !result.Success && !optionalFailure(step, result) {
 			return result
 		}
 	}
@@ -2063,9 +2154,12 @@ func (fr *FlowRunner) executeWait(step *flow.WaitStep) *core.CommandResult {
 // and a runFlow whose condition skipped it leave the clock alone: marking
 // them gave back-to-back checks for absent dialogs a fresh 7s each.
 func (fr *FlowRunner) markInteraction(step flow.Step) {
-	if _, ok := step.(*flow.RunFlowStep); ok && fr.runFlowSkipped {
-		fr.runFlowSkipped = false
-		return
+	switch step.(type) {
+	case *flow.RunFlowStep, *flow.RunScriptStep:
+		if fr.conditionSkipped {
+			fr.conditionSkipped = false
+			return
+		}
 	}
 	switch step.(type) {
 	case *flow.AssertVisibleStep, *flow.AssertNotVisibleStep, *flow.AssertTrueStep,
@@ -2113,9 +2207,22 @@ func (fr *FlowRunner) deviceID() string {
 // description. Both fill in the ${NAME}s defined in the flow files, never
 // the ones given from outside (see ScriptEngine.DisplayText).
 func (fr *FlowRunner) stepNames(step flow.Step) (describe, title string) {
-	describe = fr.script.DisplayText(step.Describe())
+	describe = fr.maskTypedName(step, fr.script.DisplayText(step.Describe()))
 	if label := step.Label(); label != "" {
-		return describe, fr.script.DisplayText(label)
+		return describe, fr.maskTypedName(step, fr.script.DisplayText(label))
 	}
 	return describe, describe
+}
+
+// effectiveFindTimeout picks the default element lookup timeout (ms) for a
+// flow: its own commandTimeout wins over the run-wide --find-timeout. 0 means
+// neither is set and the driver keeps its default.
+func effectiveFindTimeout(flowCommandTimeout, runFindTimeout int) int {
+	if flowCommandTimeout > 0 {
+		return flowCommandTimeout
+	}
+	if runFindTimeout > 0 {
+		return runFindTimeout
+	}
+	return 0
 }

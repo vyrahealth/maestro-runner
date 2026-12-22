@@ -100,7 +100,8 @@ func TestStrictDeepestPerBranchThenFirst(t *testing.T) {
 }
 
 // index sorts by position, top to bottom then left to right (Filters.kt:33-36,
-// 241-252). An index past the end matches nothing.
+// 241-252). The runner does too since 1.1.30, so the switch changes nothing
+// here. An index past the end matches nothing.
 func TestStrictIndexSortsByPosition(t *testing.T) {
 	source := screen(
 		el("StaticText", `label="Row"`, 300),
@@ -110,9 +111,9 @@ func TestStrictIndexSortsByPosition(t *testing.T) {
 	for _, tc := range []struct {
 		index, plain, strict string
 	}{
-		{"0", "300", "100"},
-		{"1", "100", "200"},
-		{"-1", "200", "300"},
+		{"0", "100", "100"},
+		{"1", "200", "200"},
+		{"-1", "300", "300"},
 		{"5", "none", "none"},
 	} {
 		plain, strict := lookupBoth(t, source, flow.Selector{Text: "Row", Index: tc.index})

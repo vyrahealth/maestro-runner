@@ -540,8 +540,16 @@ func TestClearStateSuccess(t *testing.T) {
 		t.Errorf("expected success, got error: %v", result.Error)
 	}
 
-	if len(mock.commands) != 1 || mock.commands[0] != "pm clear com.example.app" {
-		t.Errorf("expected pm clear command, got %v", mock.commands)
+	// Stopped and its screens waited out, cleared, then its task waited out
+	// (core/androidclear.go).
+	want := []string{"am force-stop 'com.example.app'", "dumpsys activity activities | grep -cE 'Hist", "pm clear com.example.app", "dumpsys activity activities | grep -cE '^ *\\* Task"}
+	if len(mock.commands) != len(want) {
+		t.Fatalf("expected %d commands, got %q", len(want), mock.commands)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(mock.commands[i], w) {
+			t.Errorf("command %d = %q, want it to start with %q", i, mock.commands[i], w)
+		}
 	}
 }
 
@@ -691,11 +699,12 @@ func TestSetOrientationLandscapeLeft(t *testing.T) {
 	if !result.Success {
 		t.Errorf("expected success, got error: %v", result.Error)
 	}
-	// Three shell commands: disable accelerometer, set rotation, then one
-	// look at the display (the mock's empty dumpsys is unobservable, so the
-	// settle wait stops after a single read).
-	if len(shell.commands) != 3 {
-		t.Fatalf("expected 3 shell commands, got %d: %v", len(shell.commands), shell.commands)
+	// Four shell commands: disable accelerometer, set rotation, one look at
+	// the display (the mock's empty dumpsys is unobservable, so the settle
+	// wait stops after a single read), then the natural size the screen size
+	// is turned from.
+	if len(shell.commands) != 4 || shell.commands[3] != "wm size" {
+		t.Fatalf("expected 4 shell commands ending in wm size, got %d: %v", len(shell.commands), shell.commands)
 	}
 	if shell.commands[1] != "settings put system user_rotation 1" {
 		t.Errorf("expected user_rotation 1, got %s", shell.commands[1])

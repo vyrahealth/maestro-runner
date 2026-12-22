@@ -339,3 +339,61 @@ func TestDestinationArchOverride(t *testing.T) {
 		t.Errorf("expected the unpinned destination, got %q", got)
 	}
 }
+
+func TestParseXcodeMajor(t *testing.T) {
+	cases := map[string]int{
+		"Xcode 26.2\nBuild version 17C52\n": 26,
+		"Xcode 14.3.1\n":                    14,
+		"garbage":                           0,
+	}
+	for in, want := range cases {
+		if got := parseXcodeMajor(in); got != want {
+			t.Errorf("parseXcodeMajor(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+// Diagnostics collection is off where xcodebuild has the flag, and the flag
+// is left out where it doesn't (Xcode 14 and older, or a version unread).
+func TestTestWithoutBuildingArgs(t *testing.T) {
+	want := "test-without-building -xctestrun r.xctestrun -destination dest -derivedDataPath dd -collect-test-diagnostics never"
+	for _, major := range []int{15, 26, 27} {
+		if got := strings.Join(testWithoutBuildingArgs("r.xctestrun", "dest", "dd", major), " "); got != want {
+			t.Errorf("Xcode %d args = %q, want %q", major, got, want)
+		}
+	}
+	for _, major := range []int{0, 14} {
+		if got := strings.Join(testWithoutBuildingArgs("r.xctestrun", "dest", "dd", major), " "); strings.Contains(got, "diagnostics") {
+			t.Errorf("Xcode %d has no diagnostics flag, args = %q", major, got)
+		}
+	}
+}
+
+// Xcode before 26 rejects arch= on a simulator destination (EAS pinned
+// 1.1.15 on its Xcode 16 images for this), so the pin is gated on the version.
+// Xcode 26 and later, and an unread version, keep it: Xcode 26's resolver
+// lists a simulator under both arm64 and x86_64.
+func TestSimulatorDestination(t *testing.T) {
+	const udid = "SIM-UDID"
+	cases := []struct {
+		goarch string
+		major  int
+		want   string
+	}{
+		{"arm64", 14, "platform=iOS Simulator,id=SIM-UDID"},
+		{"arm64", 15, "platform=iOS Simulator,id=SIM-UDID"},
+		{"arm64", 16, "platform=iOS Simulator,id=SIM-UDID"},
+		{"amd64", 16, "platform=iOS Simulator,id=SIM-UDID"},
+		{"arm64", 25, "platform=iOS Simulator,id=SIM-UDID"},
+		{"arm64", 26, "platform=iOS Simulator,arch=arm64,id=SIM-UDID"},
+		{"amd64", 26, "platform=iOS Simulator,arch=x86_64,id=SIM-UDID"},
+		{"arm64", 27, "platform=iOS Simulator,arch=arm64,id=SIM-UDID"},
+		{"arm64", 0, "platform=iOS Simulator,arch=arm64,id=SIM-UDID"},
+		{"amd64", 0, "platform=iOS Simulator,arch=x86_64,id=SIM-UDID"},
+	}
+	for _, c := range cases {
+		if got := simulatorDestination(udid, c.goarch, c.major); got != c.want {
+			t.Errorf("simulatorDestination(%s, Xcode %d) = %q, want %q", c.goarch, c.major, got, c.want)
+		}
+	}
+}

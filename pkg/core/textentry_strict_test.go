@@ -27,7 +27,7 @@ const typedEmail = "qa+signup-1790573666347@example.com"
 func TestConfirmTypedText_ExtraCharacterIsLeftAloneByDefault(t *testing.T) {
 	t.Setenv("MAESTRO_STRICT_TYPING", "")
 	f := &recordingField{value: typedEmail + "@"}
-	if note := ConfirmTypedText(f, typedEmail, "", nil); note != "" {
+	if note := ConfirmTypedText(f, typedEmail, "", true, nil); note != "" {
 		t.Fatalf("note %q, want none: without the switch a longer value is the app's", note)
 	}
 	if f.value != typedEmail+"@" || len(f.typed) != 0 {
@@ -39,7 +39,7 @@ func TestConfirmTypedText_StrictRetypesAnExtraCharacter(t *testing.T) {
 	t.Setenv("MAESTRO_STRICT_TYPING", "1")
 	quickTypedReads(t)
 	f := &recordingField{value: typedEmail + "@"}
-	note := ConfirmTypedText(f, typedEmail, "", nil)
+	note := ConfirmTypedText(f, typedEmail, "", true, nil)
 	if f.value != typedEmail {
 		t.Fatalf("field holds %q after the retype, want %q", f.value, typedEmail)
 	}
@@ -52,7 +52,7 @@ func TestConfirmTypedText_StrictRetypesOnceWhenTheAppRewritesTheField(t *testing
 	t.Setenv("MAESTRO_STRICT_TYPING", "1")
 	quickTypedReads(t)
 	f := &formattingField{value: "72.5 kg"}
-	note := ConfirmTypedText(f, "72.5", "", nil)
+	note := ConfirmTypedText(f, "72.5", "", true, nil)
 	if f.clears != 1 || f.retypes != 1 {
 		t.Fatalf("cleared %d and retyped %d times, want exactly one of each", f.clears, f.retypes)
 	}
@@ -75,7 +75,7 @@ func TestConfirmTypedText_StrictLeavesALandedValueAndASecureFieldAlone(t *testin
 				before = ""
 			}
 			f := &recordingField{value: tt.after}
-			if note := ConfirmTypedText(f, tt.typed, before, nil); note != "" || len(f.typed) != 0 {
+			if note := ConfirmTypedText(f, tt.typed, before, true, nil); note != "" || len(f.typed) != 0 {
 				t.Fatalf("note %q and %d retypes, want neither", note, len(f.typed))
 			}
 		})
@@ -127,7 +127,7 @@ func TestConfirmTypedText_StrictWaitsForALateCharacter(t *testing.T) {
 	t.Setenv("MAESTRO_STRICT_TYPING", "1")
 	quickTypedReads(t)
 	f := &lateField{value: typedEmail, late: "@", pending: true}
-	note := ConfirmTypedText(f, typedEmail, "", nil)
+	note := ConfirmTypedText(f, typedEmail, "", true, nil)
 	if f.value != typedEmail || f.inputs != 1 {
 		t.Fatalf("field holds %q after %d retypes, want %q after one", f.value, f.inputs, typedEmail)
 	}
@@ -146,7 +146,7 @@ func TestConfirmTypedText_StrictReadsTheRetypeTheSameWay(t *testing.T) {
 	t.Setenv("MAESTRO_STRICT_TYPING", "1")
 	quickTypedReads(t)
 	f := &lateField{value: typedEmail, late: "@", again: true, pending: true}
-	note := ConfirmTypedText(f, typedEmail, "", nil)
+	note := ConfirmTypedText(f, typedEmail, "", true, nil)
 	if !strings.Contains(note, "still differs") {
 		t.Errorf("note %q, want a warning that the field still differs after the retype", note)
 	}
@@ -161,7 +161,7 @@ func TestConfirmTypedText_ReadBackIsOneReadByDefault(t *testing.T) {
 	t.Setenv("MAESTRO_STRICT_TYPING", "")
 	f := &lateField{value: typedEmail, late: "@", pending: true}
 	start := time.Now()
-	if note := ConfirmTypedText(f, typedEmail, "", nil); note != "" {
+	if note := ConfirmTypedText(f, typedEmail, "", true, nil); note != "" {
 		t.Fatalf("note %q, want none", note)
 	}
 	if f.total != 1 || f.inputs != 0 {

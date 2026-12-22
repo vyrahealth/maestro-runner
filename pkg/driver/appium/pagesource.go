@@ -68,7 +68,7 @@ func ParsePageSource(xmlData string) ([]*ParsedElement, string, error) {
 
 // parseAndroidPageSource parses Android UI hierarchy XML.
 func parseAndroidPageSource(xmlData string) ([]*ParsedElement, error) {
-	decoder := xml.NewDecoder(strings.NewReader(xmlData))
+	decoder := xml.NewDecoder(strings.NewReader(core.SanitizeXML(xmlData)))
 
 	var elements []*ParsedElement
 	foundHierarchy := false
@@ -170,7 +170,7 @@ func parseAndroidPageSource(xmlData string) ([]*ParsedElement, error) {
 
 // parseIOSPageSource parses iOS UI hierarchy XML.
 func parseIOSPageSource(xmlData string) ([]*ParsedElement, error) {
-	decoder := xml.NewDecoder(strings.NewReader(xmlData))
+	decoder := xml.NewDecoder(strings.NewReader(core.SanitizeXML(xmlData)))
 
 	var elements []*ParsedElement
 	var parseElement func() (*ParsedElement, error)
@@ -218,6 +218,13 @@ func parseIOSPageSource(xmlData string) ([]*ParsedElement, error) {
 						elem.Displayed = attr.Value == "true"
 					case "selected":
 						elem.Selected = attr.Value == "true"
+					case "traits":
+						// XCUITest's source carries a selected tab or segment
+						// only in its traits ("Selected, Button"), so
+						// `selected: true` never matched through Appium.
+						if strings.Contains(attr.Value, "Selected") {
+							elem.Selected = true
+						}
 					case "focused":
 						elem.Focused = attr.Value == "true"
 					case "placeholderValue":
@@ -711,6 +718,23 @@ func SelectByIndex(candidates []*ParsedElement, index string) *ParsedElement {
 	}
 	return selected
 }
+
+// SortCandidates orders matches before one is picked. Without an index,
+// clickable ones come first; with one, Maestro skips that, drops a match
+// that contains another match, and counts the rest by position on screen
+// (top to bottom, then left to right), so this does too.
+func SortCandidates(candidates []*ParsedElement, index string) []*ParsedElement {
+	if index == "" {
+		return SortClickableFirst(candidates)
+	}
+	return core.SortByPosition(core.DeepestMatches(candidates, elementParent), elementBounds)
+}
+
+// elementParent is an element's parent, for core.DeepestMatches.
+func elementParent(e *ParsedElement) *ParsedElement { return e.Parent }
+
+// elementBounds is an element's place on screen, for core.PickAnchor.
+func elementBounds(e *ParsedElement) core.Bounds { return e.Bounds }
 
 // SortClickableFirst puts clickable elements first.
 func SortClickableFirst(elements []*ParsedElement) []*ParsedElement {

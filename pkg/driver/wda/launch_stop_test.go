@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
@@ -81,56 +80,63 @@ func TestLaunchAppArgumentsStillStopTheApp(t *testing.T) {
 	}
 }
 
-// launchFailing runs launchApp against a WDA whose launch answers "unknown to
-// FrontBoard" the first `unknown` times, and returns the launches it got.
-func launchFailing(t *testing.T, unknown int) (int, *core.CommandResult) {
+// launchResumingFrom runs launchApp with stopApp: false on an app WDA reports
+// in the given state, and returns the lifecycle calls and screenshots in order.
+func launchResumingFrom(t *testing.T, state int) []string {
 	t.Helper()
-	old := unknownAppWait
-	unknownAppWait = time.Millisecond
-	t.Cleanup(func() { unknownAppWait = old })
 	var mu sync.Mutex
-	launches := 0
+	var calls []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		mu.Lock()
 		defer mu.Unlock()
-		if strings.HasSuffix(r.URL.Path, "/wda/apps/launch") {
-			launches++
-			if launches <= unknown {
-				w.WriteHeader(http.StatusInternalServerError)
-				jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"error": "unknown error",
-					"message": `The request to open "com.test.app" failed. Application "com.test.app" is unknown to FrontBoard.`}})
-				return
-			}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/wda/apps/state"):
+			calls = append(calls, "state")
+			jsonResponse(w, map[string]interface{}{"value": state})
+			return
+		case strings.HasSuffix(r.URL.Path, "/wda/apps/terminate"):
+			calls = append(calls, "terminate")
+		case strings.HasSuffix(r.URL.Path, "/wda/apps/launch"):
+			calls = append(calls, "launch")
+		case strings.HasSuffix(r.URL.Path, "/screenshot"):
+			calls = append(calls, "screenshot")
+			jsonResponse(w, map[string]interface{}{"value": "c3RpbGw="}) // a still screen
+			return
 		}
 		jsonResponse(w, map[string]interface{}{"value": nil})
 	}))
 	defer server.Close()
+
 	client := &Client{baseURL: server.URL, httpClient: http.DefaultClient, sessionID: "test-session"}
 	driver := &Driver{client: client, info: &core.PlatformInfo{Platform: "ios"}}
-	result := driver.launchApp(&flow.LaunchAppStep{AppID: "com.test.app"})
-	return launches, result
-}
-
-// Right after a reinstall iOS may not know the app yet: the launch is sent
-// again once, and the step passes.
-func TestLaunchAppAgainWhenIOSDoesNotKnowTheAppYet(t *testing.T) {
-	launches, result := launchFailing(t, 1)
-	if !result.Success {
+	stop := false
+	if result := driver.launchApp(&flow.LaunchAppStep{AppID: "com.test.app", StopApp: &stop}); !result.Success {
 		t.Fatalf("launchApp failed: %s", result.Message)
 	}
-	if launches != 2 {
-		t.Errorf("%d launches, want 2", launches)
+	mu.Lock()
+	defer mu.Unlock()
+	return append([]string(nil), calls...)
+}
+
+// Bringing a backgrounded app back waits for the switch to finish on screen:
+// a tap sent while SpringBoard was still switching was reported as done and
+// never reached the app.
+func TestLaunchAppResumeWaitsForTheSwitch(t *testing.T) {
+	for _, state := range []int{2, 3} {
+		got := strings.Join(launchResumingFrom(t, state), ",")
+		if got != "state,launch,screenshot,screenshot" {
+			t.Errorf("state %d: calls %q, want state,launch,screenshot,screenshot", state, got)
+		}
 	}
 }
 
-// An app that really is not there fails after the one extra launch.
-func TestLaunchAppStillFailsWhenTheAppIsNotThere(t *testing.T) {
-	launches, result := launchFailing(t, 99)
-	if result.Success {
-		t.Fatal("launchApp passed with the app unknown every time")
-	}
-	if launches != 2 {
-		t.Errorf("%d launches, want 2", launches)
+// An app already in front, or not running, is not resumed: no wait.
+func TestLaunchAppNoResumeNoWait(t *testing.T) {
+	for _, state := range []int{1, 4} {
+		got := strings.Join(launchResumingFrom(t, state), ",")
+		if got != "state,launch" {
+			t.Errorf("state %d: calls %q, want state,launch", state, got)
+		}
 	}
 }

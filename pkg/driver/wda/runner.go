@@ -9,9 +9,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	goios "github.com/danielpaulus/go-ios/ios"
@@ -67,6 +69,12 @@ type Runner struct {
 	logFile             *os.File
 	portForwardListener io.Closer // Port forwarding for physical devices (go-ios)
 	isSimulatorCache    bool      // Cached device type
+
+	// keep is set by KeepRunning (--reuse-wda): WDA is started in its own
+	// process group and recorded for the next run, and unlock lets go of
+	// the device's run lock.
+	keep   bool
+	unlock func()
 }
 
 // ExternalForward reports whether MAESTRO_WDA_EXTERNAL_FORWARD is set: a physical device's WDA
@@ -268,6 +276,9 @@ func (r *Runner) Start(ctx context.Context) error {
 					return fmt.Errorf("failed to start port forwarding: %w", pferr)
 				}
 			}
+			if r.keep {
+				r.recordKept()
+			}
 			fmt.Println("WebDriverAgent started")
 			return nil
 		}
@@ -312,13 +323,12 @@ func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attem
 	r.logFile = logFile
 
 	r.cmd = exec.CommandContext(ctx, "xcodebuild",
-		"test-without-building",
-		"-xctestrun", xctestrun,
-		"-destination", r.destination(),
-		"-derivedDataPath", r.derivedDataPath(),
-	)
+		testWithoutBuildingArgs(xctestrun, r.destination(), r.derivedDataPath(), xcodeMajorVersion())...)
 	r.cmd.Stdout = r.logFile
 	r.cmd.Stderr = r.logFile
+	if r.keep {
+		setProcessGroup(r.cmd)
+	}
 
 	if attempt == 1 {
 		fmt.Println("Starting WebDriverAgent...")
@@ -341,6 +351,50 @@ func (r *Runner) startOnce(ctx context.Context, xctestrun, logPath string, attem
 		return err
 	}
 	return nil
+}
+
+// testWithoutBuildingArgs are xcodebuild's arguments to start WDA.
+// Diagnostics collection is off from Xcode 15, where the flag exists, as on
+// DeviceLab iOS: on Xcode 26 and later a failed session can otherwise hold
+// xcodebuild in `simctl diagnose` for ten minutes.
+func testWithoutBuildingArgs(xctestrun, destination, derivedData string, xcodeMajor int) []string {
+	args := []string{
+		"test-without-building",
+		"-xctestrun", xctestrun,
+		"-destination", destination,
+		"-derivedDataPath", derivedData,
+	}
+	if xcodeMajor >= 15 {
+		args = append(args, "-collect-test-diagnostics", "never")
+	}
+	return args
+}
+
+var (
+	xcodeMajorOnce sync.Once
+	xcodeMajor     int
+)
+
+// xcodeMajorVersion is the selected Xcode's major version, 0 if unknown.
+func xcodeMajorVersion() int {
+	xcodeMajorOnce.Do(func() {
+		out, err := execCommand("xcodebuild", "-version").Output()
+		if err == nil {
+			xcodeMajor = parseXcodeMajor(string(out))
+		}
+	})
+	return xcodeMajor
+}
+
+var xcodeVersionPattern = regexp.MustCompile(`Xcode (\d+)`)
+
+func parseXcodeMajor(versionOutput string) int {
+	m := xcodeVersionPattern.FindStringSubmatch(versionOutput)
+	if len(m) != 2 {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
 }
 
 // startPortForward uses go-ios to forward the WDA port from a physical device to localhost.
@@ -433,14 +487,13 @@ func setPortEnv(target interface{}, portStr string) {
 // Stop terminates the running WDA.
 func (r *Runner) Stop() {
 	// Stop port forwarding if running (for physical devices)
-	if r.portForwardListener != nil {
-		if err := r.portForwardListener.Close(); err != nil {
-			logger.Warn("failed to close port forward listener: %v", err)
-		}
-		r.portForwardListener = nil
-	}
+	r.closePortForward()
 	if r.cmd != nil && r.cmd.Process != nil {
-		if err := r.cmd.Process.Kill(); err != nil {
+		if r.keep {
+			// Its own process group: end what xcodebuild spawned too.
+			killPidGroup(r.cmd.Process.Pid)
+		}
+		if err := r.cmd.Process.Kill(); err != nil && !r.keep {
 			logger.Warn("failed to kill WDA process: %v", err)
 		}
 		r.cmd = nil
@@ -457,6 +510,10 @@ func (r *Runner) Stop() {
 // Note: Build directory is now persistent and not removed to enable build reuse.
 func (r *Runner) Cleanup() {
 	r.Stop()
+	if r.keep {
+		removeKept(r.deviceUDID)
+		r.releaseLock()
+	}
 	// Build directory is persistent (in cache), don't remove it
 }
 
@@ -626,10 +683,12 @@ func (r *Runner) destination() string {
 	// the x86_64 variant leaves testmanagerd never spawning the test
 	// bundle and `xcodebuild test-without-building` stalls past 90s
 	// without ever emitting ServerURLHere. Pin platform + arch explicitly
-	// so the resolver gets a single concrete destination.
+	// so the resolver gets a single concrete destination. Xcode before 26
+	// rejects the arch key on a simulator destination, so it is pinned only
+	// where xcodebuild takes it (see simulatorDestination).
 	isSim, _ := r.isSimulator()
 	if isSim {
-		return fmt.Sprintf("platform=iOS Simulator,arch=%s,id=%s", simulator.XcodebuildArch(runtime.GOARCH), r.deviceUDID)
+		return simulatorDestination(r.deviceUDID, runtime.GOARCH, xcodeMajorVersion())
 	}
 	// A physical device is selected by its unique id alone. xcodebuild rejects
 	// arch= (and OS=) on a device destination — "Please supply only supported
@@ -645,6 +704,20 @@ func (r *Runner) destination() string {
 		return fmt.Sprintf("platform=iOS,id=%s", r.deviceUDID)
 	}
 	return fmt.Sprintf("platform=iOS,arch=%s,id=%s", arch, r.deviceUDID)
+}
+
+// simulatorDestination is the -destination for a simulator.
+//
+// The arch pin exists for Xcode 26, whose resolver lists a simulator under
+// both arm64 and x86_64 and can stall on the wrong one. Xcode before 26 does
+// not take arch= on a simulator destination and fails the run on it, and its
+// resolver had no such ambiguity, so there the id alone is the destination.
+// An unread version (0) keeps the pin, the behaviour before this gate.
+func simulatorDestination(udid, goarch string, xcodeMajor int) string {
+	if xcodeMajor > 0 && xcodeMajor < 26 {
+		return fmt.Sprintf("platform=iOS Simulator,id=%s", udid)
+	}
+	return fmt.Sprintf("platform=iOS Simulator,arch=%s,id=%s", simulator.XcodebuildArch(goarch), udid)
 }
 
 // terminateDeviceWDA kills a WebDriverAgentRunner left running on a physical

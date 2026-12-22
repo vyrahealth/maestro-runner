@@ -1,9 +1,11 @@
 package core
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // TextEntryVerdict is what a read-back of a text field after typing tells us.
@@ -159,9 +161,12 @@ func (f funcTextField) Clear() error          { return f.clear() }
 // one the app has reformatted, is left alone — and a field that still disagrees
 // after the retry is reported in the result rather than failed, because the
 // assertion that follows will describe the real problem better than a driver
-// can. With MAESTRO_STRICT_TYPING set, each read-back, the retype's included,
-// waits for the field to hold still first (readBack).
-func ConfirmTypedText(field TextField, typed, before string, warn func(format string, args ...interface{})) string {
+// can. With retype false (`inputText` with `retype: false`) a short field is
+// only noted: a field that cuts what it is given reads back short too, and
+// typing into it again changes what the app holds. With MAESTRO_STRICT_TYPING
+// set, each read-back, the retype's included, waits for the field to hold
+// still first (readBack).
+func ConfirmTypedText(field TextField, typed, before string, retype bool, warn func(format string, args ...interface{})) string {
 	if field == nil {
 		return ""
 	}
@@ -171,9 +176,18 @@ func ConfirmTypedText(field TextField, typed, before string, warn func(format st
 	if !worthRetyping(verdict) {
 		return ""
 	}
+	if !retype {
+		if verdict != TextEntryDropped {
+			return ""
+		}
+		return fmt.Sprintf(" (field holds %d of the %d characters typed; not retyped)",
+			utf8.RuneCountInString(after), utf8.RuneCountInString(typed))
+	}
 
 	if warn != nil {
-		warn("inputText: field holds %q after typing %q — retyping", after, typed)
+		// Counts, not the text: what was typed may be a password (#219).
+		warn("inputText: field holds %d character(s) after typing %d — retyping",
+			utf8.RuneCountInString(after), utf8.RuneCountInString(typed))
 	}
 	if clearErr := field.Clear(); clearErr != nil {
 		// Without the clear, retyping would append to the partial value and
@@ -215,14 +229,14 @@ func worthRetyping(v TextEntryVerdict) bool {
 	case TextEntryDropped:
 		return true
 	case TextEntryTransformed:
-		return strictTyping()
+		return StrictTyping()
 	default:
 		return false
 	}
 }
 
-// strictTyping reports whether MAESTRO_STRICT_TYPING is set.
-func strictTyping() bool {
+// StrictTyping reports whether MAESTRO_STRICT_TYPING is set.
+func StrictTyping() bool {
 	return os.Getenv("MAESTRO_STRICT_TYPING") != ""
 }
 
@@ -248,7 +262,7 @@ var (
 // ones keeps the last good one.
 func readBack(field TextField) (string, error) {
 	text, err := field.Text()
-	if !strictTyping() || err != nil {
+	if !StrictTyping() || err != nil {
 		return text, err
 	}
 	start := time.Now()

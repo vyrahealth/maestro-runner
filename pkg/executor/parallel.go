@@ -84,6 +84,9 @@ func formatDuration(ms int64) string {
 
 // NewParallelRunner creates a parallel runner with multiple device workers.
 func NewParallelRunner(workers []DeviceWorker, config RunnerConfig) *ParallelRunner {
+	// Several devices share one terminal: a pause on one would hold the
+	// others' prompts and input, so parallel runs never pause.
+	config.Pauser = nil
 	return &ParallelRunner{
 		workers: workers,
 		config:  config,
@@ -269,10 +272,14 @@ func (pr *ParallelRunner) Run(ctx context.Context, flows []flow.Flow) (*RunResul
 	wallClockDuration := time.Since(startTime).Milliseconds()
 
 	// Mark run as complete
-	indexWriter.End()
+	cancelled := endRun(ctx, indexWriter)
 
 	// Build result using the same logic as single-device runner
-	return pr.buildRunResult(results, wallClockDuration), nil
+	result := pr.buildRunResult(results, wallClockDuration)
+	if cancelled {
+		failCancelledRun(result)
+	}
+	return result, nil
 }
 
 // buildRunResult aggregates flow results into a run result.

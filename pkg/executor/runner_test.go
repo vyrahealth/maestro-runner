@@ -353,6 +353,120 @@ func TestRunner_Run_ContextCancellation(t *testing.T) {
 	if result.FlowResults[0].Status != report.StatusSkipped {
 		t.Errorf("Flow status = %v, want %v", result.FlowResults[0].Status, report.StatusSkipped)
 	}
+	if result.Status != report.StatusFailed {
+		t.Errorf("run status = %v, want failed", result.Status)
+	}
+}
+
+func cancelTestFlows(n int) []flow.Flow {
+	flows := make([]flow.Flow, n)
+	for i := range flows {
+		flows[i] = flow.Flow{
+			SourcePath: fmt.Sprintf("f%d.yaml", i),
+			Config:     flow.Config{Name: fmt.Sprintf("Flow %d", i)},
+			Steps: []flow.Step{
+				&flow.LaunchAppStep{BaseStep: flow.BaseStep{StepType: flow.StepLaunchApp}},
+			},
+		}
+	}
+	return flows
+}
+
+// A run cancelled before its flows start keeps them skipped but fails, in
+// the result and in report.json, sequential and --parallel alike.
+func TestRunner_Run_CancelledBeforeStart_Fails(t *testing.T) {
+	for _, parallelism := range []int{0, 2} {
+		t.Run(fmt.Sprintf("parallelism=%d", parallelism), func(t *testing.T) {
+			tmpDir := t.TempDir()
+			steps := 0
+			driver := &mockDriver{
+				executeFunc: func(step flow.Step) *core.CommandResult {
+					steps++
+					return &core.CommandResult{Success: true}
+				},
+			}
+			runner := New(driver, RunnerConfig{
+				OutputDir:     tmpDir,
+				Parallelism:   parallelism,
+				Artifacts:     ArtifactNever,
+				Device:        report.Device{ID: "test"},
+				App:           report.App{ID: "com.test"},
+				RunnerVersion: "1.0.0",
+				DriverName:    "mock",
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			result, err := runner.Run(ctx, cancelTestFlows(2))
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			if steps != 0 {
+				t.Errorf("%d steps ran, want 0", steps)
+			}
+			if result.Status != report.StatusFailed {
+				t.Errorf("run status = %v, want failed", result.Status)
+			}
+			if result.SkippedFlows != 2 || result.FailedFlows != 0 {
+				t.Errorf("skipped/failed = %d/%d, want 2/0", result.SkippedFlows, result.FailedFlows)
+			}
+			for _, fr := range result.FlowResults {
+				if fr.Status != report.StatusSkipped {
+					t.Errorf("flow %q status = %v, want skipped", fr.Name, fr.Status)
+				}
+			}
+
+			index, err := report.ReadIndex(filepath.Join(tmpDir, "report.json"))
+			if err != nil {
+				t.Fatalf("ReadIndex: %v", err)
+			}
+			if index.Status != report.StatusFailed {
+				t.Errorf("report.json status = %v, want failed", index.Status)
+			}
+			for _, f := range index.Flows {
+				if f.Status != report.StatusSkipped {
+					t.Errorf("report.json flow %s status = %v, want skipped", f.ID, f.Status)
+				}
+			}
+		})
+	}
+}
+
+// Cancelled once every flow has passed, the run still passed.
+func TestRunner_Run_CancelledAfterAllPassed_Passes(t *testing.T) {
+	tmpDir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	driver := &mockDriver{
+		executeFunc: func(step flow.Step) *core.CommandResult {
+			cancel() // the only step of the only flow
+			return &core.CommandResult{Success: true}
+		},
+	}
+	runner := New(driver, RunnerConfig{
+		OutputDir:     tmpDir,
+		Artifacts:     ArtifactNever,
+		Device:        report.Device{ID: "test"},
+		App:           report.App{ID: "com.test"},
+		RunnerVersion: "1.0.0",
+		DriverName:    "mock",
+	})
+
+	result, err := runner.Run(ctx, cancelTestFlows(1))
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != report.StatusPassed {
+		t.Errorf("run status = %v, want passed", result.Status)
+	}
+	index, err := report.ReadIndex(filepath.Join(tmpDir, "report.json"))
+	if err != nil {
+		t.Fatalf("ReadIndex: %v", err)
+	}
+	if index.Status != report.StatusPassed {
+		t.Errorf("report.json status = %v, want passed", index.Status)
+	}
 }
 
 // testError implements error interface for testing.
@@ -1472,10 +1586,16 @@ func TestRunner_RepeatStep_ContextCancellation(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	execCount := 0
+	// The run is cancelled from inside the first step, so the flow has
+	// started whatever the machine's speed: a wall-clock timeout could expire
+	// before the flow began, leaving it skipped and the run passed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	driver := &mockDriver{
 		executeFunc: func(step flow.Step) *core.CommandResult {
 			execCount++
-			time.Sleep(50 * time.Millisecond)
+			cancel()
 			return &core.CommandResult{Success: true}
 		},
 	}
@@ -1503,9 +1623,6 @@ func TestRunner_RepeatStep_ContextCancellation(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
 	result, err := runner.Run(ctx, flows)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -1515,9 +1632,10 @@ func TestRunner_RepeatStep_ContextCancellation(t *testing.T) {
 	if result.Status == report.StatusPassed {
 		t.Errorf("Status should not be passed after cancellation")
 	}
-	// Should have executed less than 100 times
-	if execCount >= 100 {
-		t.Errorf("execCount = %d, should be less than 100", execCount)
+	// The loop checks the context before each pass, so nothing runs after
+	// the cancelled step.
+	if execCount != 1 {
+		t.Errorf("execCount = %d, want 1", execCount)
 	}
 }
 
@@ -1766,10 +1884,16 @@ func TestRunner_RetryStep_ContextCancellation(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	execCount := 0
+	// The run is cancelled from inside the first step, so the flow has
+	// started whatever the machine's speed: a wall-clock timeout could expire
+	// before the flow began, leaving it skipped and the run passed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	driver := &mockDriver{
 		executeFunc: func(step flow.Step) *core.CommandResult {
 			execCount++
-			time.Sleep(50 * time.Millisecond)
+			cancel()
 			return &core.CommandResult{Success: false, Error: &testError{msg: "fail"}}
 		},
 	}
@@ -1797,9 +1921,6 @@ func TestRunner_RetryStep_ContextCancellation(t *testing.T) {
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
 	result, err := runner.Run(ctx, flows)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -1809,9 +1930,10 @@ func TestRunner_RetryStep_ContextCancellation(t *testing.T) {
 	if result.Status == report.StatusPassed {
 		t.Errorf("Status should not be passed after cancellation")
 	}
-	// Should have executed less than 100 times
-	if execCount >= 100 {
-		t.Errorf("execCount = %d, should be less than 100", execCount)
+	// The loop checks the context before each pass, so nothing runs after
+	// the cancelled step.
+	if execCount != 1 {
+		t.Errorf("execCount = %d, want 1", execCount)
 	}
 }
 
@@ -2200,9 +2322,17 @@ name: Sub Flow
 		t.Fatalf("Failed to write subflow: %v", err)
 	}
 
+	// The run is cancelled from inside the first step, so the flow has
+	// started whatever the machine's speed: a wall-clock timeout could expire
+	// before the flow began, leaving it skipped and the run passed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	execCount := 0
 	driver := &mockDriver{
 		executeFunc: func(step flow.Step) *core.CommandResult {
-			time.Sleep(50 * time.Millisecond)
+			execCount++
+			cancel()
 			return &core.CommandResult{Success: false, Error: &testError{msg: "fails"}}
 		},
 	}
@@ -2228,9 +2358,6 @@ name: Sub Flow
 		},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-
 	result, err := runner.Run(ctx, flows)
 	if err != nil {
 		t.Fatalf("Run() error = %v", err)
@@ -2239,6 +2366,9 @@ name: Sub Flow
 	// Should fail due to cancellation
 	if result.Status == report.StatusPassed {
 		t.Errorf("Status should not be passed after cancellation")
+	}
+	if execCount != 1 {
+		t.Errorf("execCount = %d, want 1: no attempt after the cancelled one", execCount)
 	}
 }
 
@@ -2964,5 +3094,60 @@ func TestRunner_AssertScreenshotStep_ClearsStaleDiffOnSizeMismatch(t *testing.T)
 	}
 	if !strings.Contains(msg, "cropOn element rendered at a different size") {
 		t.Errorf("a cropOn assertion should explain why sizes drift, got %q", msg)
+	}
+}
+
+// A whole-screen baseline from another device (different size or scale) fails
+// on size, as Maestro does, and the error says why and how to fix it.
+func TestRunner_AssertScreenshotStep_FullScreenSizeMismatchHint(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	base := imagecolor.RGBA{R: 10, G: 20, B: 30, A: 255}
+	reference := encodeTestFilledPNG(t, 1080, 2340, base, nil)
+	captured := encodeTestFilledPNG(t, 1170, 2532, base, nil)
+	if err := os.WriteFile(filepath.Join(tmpDir, "reference.png"), reference, 0o644); err != nil {
+		t.Fatalf("write reference image: %v", err)
+	}
+
+	driver := &mockDriver{
+		executeFunc: func(step flow.Step) *core.CommandResult {
+			if _, ok := step.(*flow.AssertScreenshotStep); ok {
+				return &core.CommandResult{Success: true, Data: captured}
+			}
+			return &core.CommandResult{Success: true}
+		},
+	}
+	runner := New(driver, RunnerConfig{
+		OutputDir: filepath.Join(tmpDir, "output"),
+		Artifacts: ArtifactNever,
+		Device:    report.Device{ID: "test", Platform: "android"},
+		App:       report.App{ID: "com.test"},
+	})
+	flows := []flow.Flow{{
+		SourcePath: filepath.Join(tmpDir, "test.yaml"),
+		Config:     flow.Config{Name: "Assert Screenshot Other Device"},
+		Steps: []flow.Step{&flow.AssertScreenshotStep{
+			BaseStep:            flow.BaseStep{StepType: flow.StepAssertScreenshot},
+			Path:                "reference",
+			ThresholdPercentage: 95,
+		}},
+	}}
+
+	result, err := runner.Run(context.Background(), flows)
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Status != report.StatusFailed {
+		t.Fatalf("Status = %v, want %v", result.Status, report.StatusFailed)
+	}
+	msg := result.FlowResults[0].Error
+	if !strings.Contains(msg, "size mismatch: expected 1080x2340, actual 1170x2532") {
+		t.Errorf("error should name both sizes, got %q", msg)
+	}
+	if !strings.Contains(msg, "recorded on a screen of another size") {
+		t.Errorf("a full-screen mismatch should name the other-device cause, got %q", msg)
+	}
+	if strings.Contains(msg, "cropOn") {
+		t.Errorf("no cropOn hint without cropOn, got %q", msg)
 	}
 }

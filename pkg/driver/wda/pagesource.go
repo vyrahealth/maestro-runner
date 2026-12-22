@@ -89,7 +89,16 @@ func ParsePageSource(xmlData string) ([]*ParsedElement, error) {
 					case "visible":
 						elem.Displayed = attr.Value == "true"
 					case "selected":
-						elem.Selected = attr.Value == "true"
+						// Either source marking it selected counts, whatever
+						// the attribute order.
+						elem.Selected = elem.Selected || attr.Value == "true"
+					case "traits":
+						// WDA's source has no selected attribute: a selected
+						// tab or segment shows it only in its traits
+						// ("Selected, Button").
+						if hasTrait(attr.Value, "Selected") {
+							elem.Selected = true
+						}
 					case "focused":
 						elem.Focused = attr.Value == "true"
 					case "placeholderValue":
@@ -164,7 +173,7 @@ func ParsePageSource(xmlData string) ([]*ParsedElement, error) {
 // set (hosted_frames.go) and flattens it.
 func finishElementTree(root *ParsedElement) []*ParsedElement {
 	if hostedFrames() {
-		rebaseHostedFrames(root, 0, 0)
+		rebaseHostedFrames(root, 0, 0, false)
 	}
 	return flattenElement(root, 0)
 }
@@ -807,6 +816,23 @@ func isClickableType(elemType string) bool {
 	}
 }
 
+// SortCandidates orders matches before one is picked. Without an index,
+// clickable ones come first; with one, Maestro skips that, drops a match
+// that contains another match, and counts the rest by position on screen
+// (top to bottom, then left to right), so this does too.
+func SortCandidates(candidates []*ParsedElement, index string) []*ParsedElement {
+	if index == "" {
+		return SortClickableFirst(candidates)
+	}
+	return core.SortByPosition(core.DeepestMatches(candidates, elementParent), elementBounds)
+}
+
+// elementParent is an element's parent, for core.DeepestMatches.
+func elementParent(e *ParsedElement) *ParsedElement { return e.Parent }
+
+// elementBounds is an element's place on screen, for core.PickAnchor.
+func elementBounds(e *ParsedElement) core.Bounds { return e.Bounds }
+
 // SortClickableFirst reorders elements to prioritize interactive ones.
 // iOS doesn't expose a "clickable" attribute, so we determine clickability
 // from the element type (Button, Link, TextField, etc. are clickable).
@@ -936,4 +962,15 @@ func anyMatches(re *regexp.Regexp, texts []string) bool {
 // regexTextsOf lists the attributes a text selector is matched against.
 func regexTextsOf(e *ParsedElement) []string {
 	return []string{e.Label, e.Name, e.Value, e.PlaceholderValue}
+}
+
+// hasTrait reports whether WDA's comma-separated traits attribute
+// ("Selected, Button") holds trait as a whole entry.
+func hasTrait(traits, trait string) bool {
+	for _, t := range strings.Split(traits, ",") {
+		if strings.TrimSpace(t) == trait {
+			return true
+		}
+	}
+	return false
 }
