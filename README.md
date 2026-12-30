@@ -95,7 +95,7 @@ Installs a skill that tells Claude Code (and other agents that read `SKILL.md`) 
 - **DeviceLab driver** — The default driver on Android and iOS. On Android an on-device agent over WebSocket, ~2x faster than UIAutomator2 and ~5x faster than Maestro CLI; on iOS a prebuilt XCUITest agent, on simulators and real iPhones
 - **Parallel execution** — Dynamic work distribution across devices, not static sharding. Faster devices pick up more tests automatically, so no device sits idle
 - **App install built-in** — `--app-file app.apk` installs the app before testing, so you always test the right build
-- **Wide OS compatibility** — Android 5.0+ (API 21+) and iOS 15.0+, no version restrictions
+- **Wide OS compatibility** — Android and iOS 15.0+. On Android the default DeviceLab driver is built for Android 5.0+ (API 21+) and tested from Android 7.0 (API 24); the UIAutomator2 driver needs Android 8.0+ (API 26+)
 - **Reports** — HTML, JUnit XML, and Allure-compatible reports out of the box
 - **Clear error messages** — `element not found: text="Login"` instead of `io.grpc.StatusRuntimeException: UNKNOWN`
 - **Pre-flight validation** — Catches flow errors, circular dependencies, and missing files before execution starts
@@ -113,6 +113,7 @@ Installs a skill that tells Claude Code (and other agents that read `SKILL.md`) 
 |--------|----------|-------------|
 | **DeviceLab** | Android | Default since v1.1.28. On-device WebSocket driver, ~2x faster than UIAutomator2. |
 | **UIAutomator2** | Android | `--driver uiautomator2`. Direct connection to the device, no external server needed. |
+| **apksim** (experimental) | Android | An [apksim](docs/apksim.md) device runs the app on macOS or Linux without an emulator. DeviceLab runs inside the app by default; `--driver uiautomator2` drives it from outside. |
 | **DeviceLab** | iOS | Default since v1.1.28. The DeviceLab iOS agent, on simulators and real iPhones (real iPhones need `--team-id`). `--driver devicelab-legacy` keeps the previous runner. |
 | **WDA (WebDriverAgent)** | iOS | `--driver wda`. Supports simulators and physical devices. `--reuse-wda` leaves WebDriverAgent running between runs and reuses it. |
 | **Browser (CDP)** | Web | `--platform web`. Chrome/Chromium automation via Chrome DevTools Protocol. |
@@ -137,6 +138,43 @@ maestro-runner --driver uiautomator2 test flows/        # UIAutomator2
 
 All existing Maestro YAML flows work as-is — no changes needed. The driver also includes bounds stabilization for animated elements and improved special character handling in text selectors.
 
+## Android Without an Emulator (apksim, experimental)
+
+**Credit:** apksim support in maestro-runner was started by [@tajchert](https://github.com/tajchert), who built the first
+driver for it ([#322](https://github.com/devicelab-dev/maestro-runner/pull/322)) and wrote the sample app and the benchmark
+used below. We built on that work with a DeviceLab driver that runs inside the app, and the spare and fast-idle options.
+Thank you.
+
+[apksim](docs/apksim.md), part of Google's Android CLI, runs an Android app as an ordinary process on macOS or Linux:
+no emulator to boot, no system image. maestro-runner recognises an apksim device by itself, so the command is the same
+as for a phone or an emulator.
+
+```bash
+ANDROID_CLI_APKSIM=1 android apksim -- adbd --port 5584 --headless --instance apksim-5584 &
+adb connect 127.0.0.1:5584
+maestro-runner --device 127.0.0.1:5584 --app-file app.apk test flows/
+```
+
+| Same 10 flows, same sample app | Time | Measured by |
+|---|---|---|
+| Maestro CLI on an emulator | 114.1 s | [@tajchert](https://github.com/tajchert) |
+| maestro-runner on an emulator | 66.6 s | [@tajchert](https://github.com/tajchert) |
+| maestro-runner on apksim, control-socket driver (`--driver uiautomator2`) | 26.1 s | [@tajchert](https://github.com/tajchert) |
+| maestro-runner on apksim, DeviceLab inside the app (the default) | 16.7 s | us |
+| ... with `--apksim-spare` | 12.6 s | us |
+| ... with `--apksim-fast-idle` | 12.7 s | us |
+| ... with `--apksim-spare` and `--apksim-fast-idle` | **8.7 s** | us |
+
+The first three rows are [@tajchert](https://github.com/tajchert)'s own figures, medians of three runs on their machine, from
+[their benchmark](https://github.com/tajchert/maestro-runner-droidsim#benchmark). The last four are ours, on a different
+Mac, so read the two groups side by side rather than as one exact ratio: that driver took 42 s on our machine. Every flow in
+this suite clears the app's state, which is where the spare helps; a suite that never clears state gains nothing from it.
+`--apksim-fast-idle` is for apps without animated screen transitions.
+
+An instance holds one app, with no system UI, other apps or Google Play services, and some apps do not start on it.
+Neither driver uses a documented interface, so an Android CLI update can break them. The drivers, the options and the
+limits are in [docs/apksim.md](docs/apksim.md).
+
 ## CI/CD Integration
 
 maestro-runner is built for CI/CD pipelines — single binary, no JVM startup, low memory footprint. Works with GitHub Actions, GitLab CI, Jenkins, CircleCI, and any CI system that supports Android emulators or iOS simulators.
@@ -158,6 +196,17 @@ waitForIdleTimeout: 3000    # Device idle wait (ms), 0 to disable
 - tapOn: "Login"
 - assertVisible: "Welcome"
 ```
+
+A flow file is one test, as in Maestro, also when its steps are all `runFlow`s: what one sub-flow keeps in `output` the next one reads, and a failing one ends the test. To run each `runFlow` of such a file as a test of its own instead, say so in its header (Maestro keeps the key and runs the file as one flow):
+
+```yaml
+suite: true                 # Each runFlow below runs as a flow of its own
+---
+- runFlow: login.yaml
+- runFlow: checkout.yaml
+```
+
+A suite holds only `runFlow` steps of files, two or more, without `when:`, an else or inline `commands:`, and has no `onFlowStart` or `onFlowComplete` of its own (its parts run as flows of their own, so those would never run); a file that says `suite: true` and holds anything else fails validation. Each part takes the suite's `appId` and `env`, and its `runFlow`'s `env`. The key splits only a file the run starts with: a file that a `runFlow` or `retry` runs is one sub-flow, and a part of a suite is one flow, `suite: true` or not, and the run's log warns. A folder of flows, or `flows:` in `config.yaml`, also runs several tests together.
 
 ## Visual Regression (`assertScreenshot`)
 

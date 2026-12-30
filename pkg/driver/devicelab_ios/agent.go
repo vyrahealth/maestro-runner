@@ -31,6 +31,21 @@ const (
 	testTargetName = "DevicelabIOSAgentUITests"
 )
 
+// agentCaptureSettings are written into every xctestrun the agent runs from.
+// The agent is one UI test that never ends on its own: it waits for commands
+// until the run stops it. With Xcode's defaults (a screen recording of the
+// test, attachments kept until the test succeeds), the recording and the
+// attachments are never cleaned up and pile up on the device as System Data,
+// around 150 MB per minute of testing on an iPhone, until installs fail with
+// "No space left on device". Screenshots instead of a recording, and no kept
+// attachments, stop that; the agent takes its own screenshots on request and
+// needs neither.
+var agentCaptureSettings = map[string]string{
+	"PreferredScreenCaptureFormat": "screenshots",
+	"SystemAttachmentLifetime":     "keepNever",
+	"UserAttachmentLifetime":       "keepNever",
+}
+
 // Launch modes.
 const (
 	ModeAuto       = "auto"       // simctl launch, xcodebuild if it does not come up
@@ -250,10 +265,13 @@ func StartAgent(ctx context.Context, opts AgentOptions) (*Agent, *Client, error)
 	if err := a.install(ctx, m.Version); err != nil {
 		return nil, nil, err
 	}
-	c, err := a.launch(ctx)
+	// The launch sends the app in front to the background (front.go).
+	front, why := frontApp(ctx, opts.UDID)
+	c, err := launchAgent(a, ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+	a.bringBack(ctx, c, front, why)
 	c.SetReviver(a.revive)
 	return a, c, nil
 }
@@ -342,6 +360,9 @@ func fileSHA256(path string) string {
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// launchAgent is (*Agent).launch, StartAgent's fresh start; tests replace it.
+var launchAgent = (*Agent).launch
 
 // launch starts the agent on a free port, by simctl launch and, failing that
 // (auto mode), by xcodebuild test-without-building.
@@ -475,8 +496,9 @@ func keepPreviousLog(path string, keep int) {
 }
 
 // xctestrunFor writes a copy of agent.xctestrun next to the apps with the
-// port and token set, one per port so parallel simulators never share a
-// file. It holds the token, so only this user may read it.
+// port, the capture settings and the token set, one per port so parallel
+// simulators never share a file. It holds the token, so only this user may
+// read it.
 func (a *Agent) xctestrunFor(port int) (string, error) {
 	src := filepath.Join(a.opts.Dir, "agent.xctestrun")
 	dst := filepath.Join(a.opts.Dir, fmt.Sprintf("agent-%d.xctestrun", port))
@@ -484,25 +506,15 @@ func (a *Agent) xctestrunFor(port int) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", src, err)
 	}
-	if err := os.WriteFile(dst, raw, 0o600); err != nil {
+	out, err := renderXctestrun(raw, port, agentBundleIDs(""))
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", src, err)
+	}
+	if err := os.WriteFile(dst, out, 0o600); err != nil {
 		return "", err
 	}
-	if err := os.Chmod(dst, 0o600); err != nil {
-		return "", err
-	}
-	for _, key := range []string{"EnvironmentVariables", "TestingEnvironmentVariables"} {
-		path := fmt.Sprintf("%s.%s.DL_AGENT_PORT", testTargetName, key)
-		if out, err := exec.Command("plutil", "-replace", path, "-string", strconv.Itoa(port), dst).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("set port in %s: %v: %s", dst, err, strings.TrimSpace(string(out)))
-		}
-		path = fmt.Sprintf("%s.%s.%s", testTargetName, key, snapshotDepthVar)
-		if out, err := exec.Command("plutil", "-replace", path, "-string", agentSnapshotMaxDepth(), dst).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("set snapshot depth in %s: %v: %s", dst, err, strings.TrimSpace(string(out)))
-		}
-		path = fmt.Sprintf("%s.%s.%s", testTargetName, key, agentTokenVar)
-		if out, err := exec.Command("plutil", "-replace", path, "-string", a.token, dst).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("set token in %s: %v: %s", dst, err, strings.TrimSpace(string(out)))
-		}
+	if err := setXctestrunEnv(dst, map[string]string{agentTokenVar: a.token}); err != nil {
+		return "", fmt.Errorf("set token in %s: %w", dst, err)
 	}
 	return dst, nil
 }
@@ -630,9 +642,19 @@ func (a *Agent) stopXcodebuild() {
 func simctl(ctx context.Context, timeout time.Duration, args ...string) (string, error) {
 	c, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out, err := exec.CommandContext(c, "xcrun", append([]string{"simctl"}, args...)...).CombinedOutput()
+	cmd := exec.CommandContext(c, "xcrun", append([]string{"simctl"}, args...)...)
+	// simctl spawn hands its output to the process it starts in the
+	// simulator, which the deadline's kill of xcrun does not reach: without
+	// a bound on the wait for that output, a wedged simulator held the call
+	// past its timeout.
+	cmd.WaitDelay = simctlWaitDelay
+	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
+
+// simctlWaitDelay bounds how long simctl waits for its output once xcrun has
+// exited or been killed at the deadline.
+const simctlWaitDelay = 2 * time.Second
 
 // oneLine is s up to its first line break, for a one-line console note.
 func oneLine(s string) string {

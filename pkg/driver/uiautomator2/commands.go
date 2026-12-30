@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -654,11 +655,16 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 		direction = "down"
 	}
 
-	maxScrolls := 20
+	maxScrolls := core.ScrollUntilVisibleDefaultMaxScrolls
 	if step.MaxScrolls > 0 {
 		maxScrolls = step.MaxScrolls
+	} else if core.ScrollLooksUntilTimeout(step) {
+		// The step's own timeout is its budget, as in Maestro and on the iOS
+		// drivers: the default count, which could end the step before that
+		// timeout, does not apply.
+		maxScrolls = math.MaxInt
 	}
-	timeout := 30 * time.Second
+	timeout := core.ScrollUntilVisibleDefaultTimeout
 	if step.TimeoutMs > 0 {
 		timeout = time.Duration(step.TimeoutMs) * time.Millisecond
 	}
@@ -709,6 +715,11 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 	for i := 0; i < maxScrolls && time.Now().Before(deadline); i++ {
 		wasHanging := hanging
 		hanging = nil
+		// A cancelled run stops here: with a timeout of its own the step
+		// would otherwise swipe on a still screen until that timeout.
+		if err := d.parentContext().Err(); err != nil {
+			return errorResult(fmt.Errorf("scroll cancelled: %w", err), "")
+		}
 		// Try to find element (short timeout - includes page source fallback)
 		_, info, err := d.findElement(step.Element, true, 1000)
 		if err == nil && info != nil {
@@ -765,7 +776,11 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 			if hanging != nil {
 				return successResult(fmt.Sprintf("Element visible after %d scrolls (end of content, partly past its scroll container)", i), hanging)
 			}
-			return errorResult(fmt.Errorf("element not found"), fmt.Sprintf("Element not found: scrolling %s made no progress after %d scrolls (end of content?)", direction, i))
+			// A step with its own timeout looks until it passes, as in Maestro:
+			// a list still filling reads as stuck too.
+			if !core.ScrollLooksUntilTimeout(step) {
+				return errorResult(fmt.Errorf("element not found"), fmt.Sprintf("Element not found: scrolling %s made no progress after %d scrolls (end of content?)", direction, i))
+			}
 		}
 
 		scrollErr := error(nil)
@@ -786,6 +801,11 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 	}
 	if hanging != nil {
 		return successResult("Element visible (scrolls ran out, partly past its scroll container)", hanging)
+	}
+	// A step with its own timeout that ran out of it fails in Maestro's
+	// words; one without keeps its message, however its loop ended.
+	if core.ScrollLooksUntilTimeout(step) && !time.Now().Before(deadline) {
+		return errorResult(fmt.Errorf("element not found"), core.ScrollTimeoutMessage(step.Element.Describe(), direction, timeout))
 	}
 	return errorResult(fmt.Errorf("element not found"), fmt.Sprintf("Element not found after %d scrolls", maxScrolls))
 }
@@ -2037,6 +2057,10 @@ func (d *Driver) waitForAnimationToEnd(step *flow.WaitForAnimationToEndStep) *co
 // "soft" — it never fails, even when the screen never stabilizes, since the
 // surrounding flow may genuinely involve an indefinite animation and we don't
 // want to block test progress.
+// screenshotRetryGap is the pause before waitForAnimationToEnd asks again
+// after a screenshot that failed.
+const screenshotRetryGap = 250 * time.Millisecond
+
 func waitForScreenStatic(d *Driver, timeoutMs int) *core.CommandResult {
 	if timeoutMs <= 0 {
 		timeoutMs = 15000
@@ -2045,15 +2069,26 @@ func waitForScreenStatic(d *Driver, timeoutMs int) *core.CommandResult {
 
 	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
 	start := time.Now()
+	// compared: one pair of screenshots was taken. shotErr: the last capture
+	// that failed.
+	compared := false
+	var shotErr error
 	for time.Now().Before(deadline) {
 		prev, err := d.client.Screenshot()
-		if err != nil {
-			return errorResult(err, fmt.Sprintf("Failed to take screenshot: %v", err))
+		var curr []byte
+		if err == nil {
+			curr, err = d.client.Screenshot()
 		}
-		curr, err := d.client.Screenshot()
 		if err != nil {
-			return errorResult(err, fmt.Sprintf("Failed to take screenshot: %v", err))
+			// A screenshot can fail while a window is being redrawn. The
+			// step waits for the screen to settle, so it takes the next
+			// round instead of failing the flow on one bad capture (#305).
+			shotErr = err
+			logger.Debug("[uiautomator2] waitForAnimationToEnd: screenshot failed, trying again: %v", err)
+			time.Sleep(screenshotRetryGap)
+			continue
 		}
+		compared = true
 		diff := core.ImageDifference(prev, curr)
 		if diff <= threshold {
 			elapsed := time.Since(start)
@@ -2061,6 +2096,11 @@ func waitForScreenStatic(d *Driver, timeoutMs int) *core.CommandResult {
 		}
 	}
 
+	if !compared && shotErr != nil {
+		// Not one screenshot in the whole wait: nothing was compared, and the
+		// agent may have stopped answering. Passing here would hide that.
+		return errorResult(shotErr, fmt.Sprintf("Failed to take screenshot: %v", shotErr))
+	}
 	return successResult(fmt.Sprintf("Animation did not settle within %dms — continuing", timeoutMs), nil)
 }
 

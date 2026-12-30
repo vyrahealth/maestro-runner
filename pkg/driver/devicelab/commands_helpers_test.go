@@ -1,9 +1,12 @@
 package devicelab
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1065,19 +1068,24 @@ func (c *escKeyboardClient) PressKeyCode(code int) error {
 }
 
 func TestHideKeyboard_BackOnlyWhileKeyboardIsUp(t *testing.T) {
+	back := []int{uiautomator2.KeyCodeBack}
 	for name, tc := range map[string]struct {
 		closesOnEsc bool
 		closesOnKey int
 		focusPkg    string
 		wantKeys    []int
+		wantEsc     int
 		wantMsg     string
 	}{
-		"keyboard honours ESC":        {closesOnEsc: true, wantKeys: nil, wantMsg: "Keyboard hidden"},
-		"keyboard ignores ESC (#42)":  {closesOnKey: uiautomator2.KeyCodeBack, wantKeys: []int{uiautomator2.KeyCodeBack}, wantMsg: "via back key"},
-		"keyboard ignores everything": {wantKeys: []int{uiautomator2.KeyCodeBack}, wantMsg: "not confirmed"},
+		// ESC reaches the app, which may close a dialog on it (#303), so the
+		// focused app's keyboard gets BACK and never ESC.
+		"keyboard closes on BACK": {closesOnKey: uiautomator2.KeyCodeBack, wantKeys: back, wantMsg: "Keyboard hidden"},
+		"keyboard ignores BACK":   {wantKeys: back, wantMsg: "not confirmed"},
+		"ESC is not tried first":  {closesOnEsc: true, wantKeys: back, wantMsg: "not confirmed"},
 		// Just after an app switch: the previous app's keyboard still reads
 		// as shown while another app has focus. BACK would navigate that app.
-		"keyboard left by another app": {focusPkg: "com.other", wantKeys: nil, wantMsg: "not the focused app's"},
+		"keyboard left by another app":              {focusPkg: "com.other", wantEsc: 1, wantMsg: "not the focused app's"},
+		"keyboard left by another app, honours ESC": {focusPkg: "com.other", closesOnEsc: true, wantEsc: 1, wantMsg: "Keyboard hidden"},
 	} {
 		shell := &keyboardShell{focusPkg: tc.focusPkg}
 		client := &escKeyboardClient{trackingClient: newTrackingClient(), shell: shell, closesOnEsc: tc.closesOnEsc, closesOnKey: tc.closesOnKey}
@@ -1087,11 +1095,11 @@ func TestHideKeyboard_BackOnlyWhileKeyboardIsUp(t *testing.T) {
 		if !res.Success || !strings.Contains(res.Message, tc.wantMsg) {
 			t.Errorf("%s: success=%v message %q, want %q", name, res.Success, res.Message, tc.wantMsg)
 		}
-		if client.escCount != 1 {
-			t.Errorf("%s: ESC sent %d times, want once", name, client.escCount)
+		if client.escCount != tc.wantEsc {
+			t.Errorf("%s: ESC sent %d times, want %d", name, client.escCount, tc.wantEsc)
 		}
 		if fmt.Sprint(client.pressKeyCodes) != fmt.Sprint(tc.wantKeys) {
-			t.Errorf("%s: keys %v, want %v (BACK once, only while the keyboard is up)", name, client.pressKeyCodes, tc.wantKeys)
+			t.Errorf("%s: keys %v, want %v (BACK once, only for the focused app's keyboard)", name, client.pressKeyCodes, tc.wantKeys)
 		}
 	}
 }
@@ -1428,15 +1436,60 @@ func TestWaitForAnimationToEnd_SettlesQuickly(t *testing.T) {
 }
 
 func TestWaitForAnimationToEnd_ScreenshotError(t *testing.T) {
+	// Not one screenshot in the whole wait: the step fails with the capture
+	// error, after trying until its timeout and not on the first error.
 	client := &screenshotClient{
 		trackingClient: newTrackingClient(),
 		err:            errors.New("screenshot blocked"),
 	}
 	driver := New(client, &core.PlatformInfo{}, &mockShell{})
-	res := driver.waitForAnimationToEnd(&flow.WaitForAnimationToEndStep{})
-	if res.Success {
-		t.Error("waitForAnimationToEnd should fail when screenshot errors")
+	start := time.Now()
+	res := driver.waitForAnimationToEnd(&flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{TimeoutMs: 600}})
+	if res.Success || !strings.Contains(res.Message, "screenshot blocked") {
+		t.Errorf("success=%v message %q, want a failure naming the screenshot error", res.Success, res.Message)
 	}
+	if waited := time.Since(start); waited < 500*time.Millisecond {
+		t.Errorf("gave up after %v, want it to keep trying until the 600ms timeout", waited)
+	}
+}
+
+// flakyShotClient fails the screenshot whose call number is failOn (from 1),
+// and returns frame for every other.
+type flakyShotClient struct {
+	*trackingClient
+	failOn int
+	calls  int
+	frame  []byte
+}
+
+func (f *flakyShotClient) Screenshot() ([]byte, error) {
+	f.calls++
+	if f.calls == f.failOn {
+		return nil, errors.New("surface not ready")
+	}
+	return f.frame, nil
+}
+
+func TestWaitForAnimationToEnd_RetriesAFailedScreenshot(t *testing.T) {
+	// A capture that fails while a window is redrawn is not the step's
+	// failure: the next round's screenshots settle it (#305).
+	for name, failOn := range map[string]int{"first of a pair": 1, "second of a pair": 2} {
+		client := &flakyShotClient{trackingClient: newTrackingClient(), failOn: failOn, frame: tinyPNG(t)}
+		driver := New(client, &core.PlatformInfo{}, &mockShell{})
+		res := driver.waitForAnimationToEnd(&flow.WaitForAnimationToEndStep{BaseStep: flow.BaseStep{TimeoutMs: 3000}})
+		if !res.Success || !strings.Contains(res.Message, "Animation ended") {
+			t.Errorf("%s: success=%v message %q, want the wait to settle after the failed screenshot", name, res.Success, res.Message)
+		}
+	}
+}
+
+func tinyPNG(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 4, 4))); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 // =============================================================================
@@ -2162,6 +2215,117 @@ func TestLongPressOn_CustomDuration(t *testing.T) {
 	})
 	if client.longClicks[0].Duration != 2500 {
 		t.Errorf("custom duration: got %d, want 2500", client.longClicks[0].Duration)
+	}
+}
+
+// =============================================================================
+// longPressOn / doubleTapOn — a bare point (no selector) is a place on the
+// screen, as it is for tapOn: no element is looked up.
+// =============================================================================
+
+func newPointOnlyDriver() (*Driver, *scriptedClickClient) {
+	client := &scriptedClickClient{scriptedClient: &scriptedClient{trackingClient: newTrackingClient()}}
+	client.findElementErr = errors.New("a bare point must not look up an element")
+	return New(client, &core.PlatformInfo{ScreenWidth: 1080, ScreenHeight: 2400}, &mockShell{}), client
+}
+
+func TestLongPressOn_PointOnly(t *testing.T) {
+	driver, client := newPointOnlyDriver()
+
+	res := driver.longPressOn(&flow.LongPressOnStep{Selector: flow.Selector{Point: "50%,25%"}, DurationMs: 1000})
+	if !res.Success {
+		t.Fatalf("longPressOn with a bare point: %v", res.Error)
+	}
+	if len(client.longClicks) != 1 || client.longClicks[0] != (longClickArgs{540, 600, 1000}) {
+		t.Errorf("expected LongClick(540, 600, 1000), got %v", client.longClicks)
+	}
+}
+
+func TestLongPressOn_PointOnlyDefaultDurationAndAbsolute(t *testing.T) {
+	driver, client := newPointOnlyDriver()
+
+	res := driver.longPressOn(&flow.LongPressOnStep{Selector: flow.Selector{Point: "100, 200"}})
+	if !res.Success {
+		t.Fatalf("longPressOn with a bare point: %v", res.Error)
+	}
+	if len(client.longClicks) != 1 || client.longClicks[0] != (longClickArgs{100, 200, 3000}) {
+		t.Errorf("expected LongClick(100, 200, 3000), got %v", client.longClicks)
+	}
+}
+
+func TestLongPressOn_PointOnlyOutOfRange(t *testing.T) {
+	driver, client := newPointOnlyDriver()
+
+	if res := driver.longPressOn(&flow.LongPressOnStep{Selector: flow.Selector{Point: "150%,10%"}}); res.Success {
+		t.Error("a point outside the screen should fail")
+	}
+	if len(client.longClicks) != 0 {
+		t.Errorf("nothing should be pressed, got %v", client.longClicks)
+	}
+}
+
+func TestDoubleTapOn_PointOnly(t *testing.T) {
+	driver, client := newPointOnlyDriver()
+
+	res := driver.doubleTapOn(&flow.DoubleTapOnStep{Selector: flow.Selector{Point: "50%,25%"}})
+	if !res.Success {
+		t.Fatalf("doubleTapOn with a bare point: %v", res.Error)
+	}
+	if len(client.doubleClicks) != 1 || client.doubleClicks[0] != [2]int{540, 600} {
+		t.Errorf("expected DoubleClick(540, 600), got %v", client.doubleClicks)
+	}
+}
+
+func TestDoubleTapOn_PointOnlyOutOfRange(t *testing.T) {
+	driver, client := newPointOnlyDriver()
+
+	if res := driver.doubleTapOn(&flow.DoubleTapOnStep{Selector: flow.Selector{Point: "10%,150%"}}); res.Success {
+		t.Error("a point outside the screen should fail")
+	}
+	if len(client.doubleClicks) != 0 {
+		t.Errorf("nothing should be tapped, got %v", client.doubleClicks)
+	}
+}
+
+// Right after an inputText a bare point still skips the keyboard check, as
+// tapOn does: there is no element for the keyboard to cover.
+func TestPointOnly_AfterInputSkipsKeyboardCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(*Driver) *core.CommandResult
+	}{
+		{"longPressOn", func(d *Driver) *core.CommandResult {
+			return d.longPressOn(&flow.LongPressOnStep{Selector: flow.Selector{Point: "50%,25%"}})
+		}},
+		{"doubleTapOn", func(d *Driver) *core.CommandResult {
+			return d.doubleTapOn(&flow.DoubleTapOnStep{Selector: flow.Selector{Point: "50%,25%"}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &scriptedClickClient{scriptedClient: &scriptedClient{trackingClient: newTrackingClient()}}
+			shell := &mockShell{out: "mInputShown=true"}
+			driver := New(client, &core.PlatformInfo{ScreenWidth: 1080, ScreenHeight: 2400}, shell)
+			driver.lastStepWasInput = true
+
+			if res := tc.run(driver); !res.Success {
+				t.Fatalf("%s with a bare point after input: %v", tc.name, res.Error)
+			}
+			// The point still needs the screen size (`wm size`); only the
+			// keyboard query and the element lookup are the check.
+			for _, cmd := range shell.commands {
+				if strings.Contains(cmd, "InputMethod") {
+					t.Errorf("no keyboard check expected, got shell %q", cmd)
+				}
+			}
+			if client.findElementCalls != 0 {
+				t.Errorf("no keyboard check expected, got %d element lookups", client.findElementCalls)
+			}
+			// The keyboard check is where the input flag is consumed; tapOn's
+			// bare point leaves it alone too.
+			if !driver.lastStepWasInput {
+				t.Error("bare point went through the keyboard check: input flag was consumed")
+			}
+		})
 	}
 }
 

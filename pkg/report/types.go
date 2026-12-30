@@ -178,15 +178,20 @@ type FlowDetail struct {
 	Tags       []string `json:"tags,omitempty"`
 	// Properties are the flow's custom `properties:` map, emitted as JUnit
 	// testcase properties so flows can carry test-tracking ids into CI.
-	Properties  map[string]string `json:"properties,omitempty"`
-	Device      *Device           `json:"device,omitempty"` // Device that ran this flow (for multi-device runs)
-	StartTime   time.Time         `json:"startTime"`
-	EndTime     *time.Time        `json:"endTime,omitempty"`
-	Duration    *int64            `json:"duration,omitempty"` // milliseconds
-	Commands    []Command         `json:"commands"`
-	StepLatency *StepLatency      `json:"stepLatency,omitempty"` // p50/p95/max over this flow's commands
-	Artifacts   FlowArtifacts     `json:"artifacts"`
-	ConsoleLogs []ConsoleLog      `json:"consoleLogs,omitempty"` // Browser console / page errors captured during the flow (web only)
+	Properties map[string]string `json:"properties,omitempty"`
+	Device     *Device           `json:"device,omitempty"` // Device that ran this flow (for multi-device runs)
+	StartTime  time.Time         `json:"startTime"`
+	EndTime    *time.Time        `json:"endTime,omitempty"`
+	Duration   *int64            `json:"duration,omitempty"` // milliseconds
+	Commands   []Command         `json:"commands"`
+	// OnFlowStart and OnFlowComplete are the steps the flow's hooks ran, kept
+	// apart from Commands so the body's commands keep their indexes. Empty
+	// when the flow has no such hook or it did not run.
+	OnFlowStart    []Command     `json:"onFlowStart,omitempty"`
+	OnFlowComplete []Command     `json:"onFlowComplete,omitempty"`
+	StepLatency    *StepLatency  `json:"stepLatency,omitempty"` // p50/p95/max over this flow's commands
+	Artifacts      FlowArtifacts `json:"artifacts"`
+	ConsoleLogs    []ConsoleLog  `json:"consoleLogs,omitempty"` // Browser console / page errors captured during the flow (web only)
 	// SystemAlerts are the system alerts dismissed during the flow, in order
 	// (MAESTRO_WDA_DISMISS_SYSTEM_ALERTS).
 	SystemAlerts []SystemAlert `json:"systemAlerts,omitempty"`
@@ -205,6 +210,51 @@ type SystemAlert struct {
 	Step string `json:"step,omitempty"`
 }
 
+// Hook names, as written in a flow's config and as the type of the group
+// CommandsWithHooks puts a hook's steps under.
+const (
+	HookOnFlowStart    = "onFlowStart"
+	HookOnFlowComplete = "onFlowComplete"
+)
+
+// CommandsWithHooks is the flow's commands with each hook's steps as one
+// group command around them: onFlowStart first, onFlowComplete last. The
+// reports that list a flow's steps in order (JUnit, Allure) read this; the
+// flow's JSON keeps the three lists apart.
+func (d *FlowDetail) CommandsWithHooks() []Command {
+	if len(d.OnFlowStart) == 0 && len(d.OnFlowComplete) == 0 {
+		return d.Commands
+	}
+	all := make([]Command, 0, len(d.Commands)+2)
+	if len(d.OnFlowStart) > 0 {
+		all = append(all, hookGroup(HookOnFlowStart, d.OnFlowStart))
+	}
+	all = append(all, d.Commands...)
+	if len(d.OnFlowComplete) > 0 {
+		all = append(all, hookGroup(HookOnFlowComplete, d.OnFlowComplete))
+	}
+	return all
+}
+
+// hookGroup is a hook's steps as one command: failed when a step failed,
+// lasting as long as its steps together.
+func hookGroup(name string, steps []Command) Command {
+	group := Command{ID: name, Type: name, YAML: name, Status: StatusPassed, SubCommands: steps}
+	var total int64
+	for i := range steps {
+		if steps[i].Status == StatusFailed {
+			group.Status = StatusFailed
+		}
+		if steps[i].Duration != nil {
+			total += *steps[i].Duration
+		}
+	}
+	group.StartTime = steps[0].StartTime
+	group.EndTime = steps[len(steps)-1].EndTime
+	group.Duration = &total
+	return group
+}
+
 // ConsoleLog represents a single browser console message or uncaught JS
 // exception captured during a web flow. Levels: "log", "warn", "error",
 // "info", "debug", "exception".
@@ -215,18 +265,22 @@ type ConsoleLog struct {
 
 // Command represents a single command execution.
 type Command struct {
-	ID          string           `json:"id"`
-	Index       int              `json:"index"`
-	Type        string           `json:"type"`
-	Label       string           `json:"label,omitempty"` // Human-readable description from YAML label field
-	YAML        string           `json:"yaml,omitempty"`
-	Status      Status           `json:"status"`
-	StartTime   *time.Time       `json:"startTime,omitempty"`
-	EndTime     *time.Time       `json:"endTime,omitempty"`
-	Duration    *int64           `json:"duration,omitempty"` // milliseconds
-	Params      *CommandParams   `json:"params,omitempty"`
-	Element     *Element         `json:"element,omitempty"`
-	Error       *Error           `json:"error,omitempty"`
+	ID        string         `json:"id"`
+	Index     int            `json:"index"`
+	Type      string         `json:"type"`
+	Label     string         `json:"label,omitempty"` // Human-readable description from YAML label field
+	YAML      string         `json:"yaml,omitempty"`
+	Status    Status         `json:"status"`
+	StartTime *time.Time     `json:"startTime,omitempty"`
+	EndTime   *time.Time     `json:"endTime,omitempty"`
+	Duration  *int64         `json:"duration,omitempty"` // milliseconds
+	Params    *CommandParams `json:"params,omitempty"`
+	Element   *Element       `json:"element,omitempty"`
+	Error     *Error         `json:"error,omitempty"`
+	// Message is what a passed step reports about its outcome when passing
+	// alone does not say it ("Airplane mode already enabled"). Most steps
+	// leave it empty.
+	Message     string           `json:"message,omitempty"`
 	Artifacts   CommandArtifacts `json:"artifacts"`
 	SubCommands []Command        `json:"subCommands,omitempty"` // For runFlow, repeat, retry
 	Logs        []string         `json:"logs,omitempty"`        // console.log/warn/error output of the step's scripts
@@ -281,7 +335,11 @@ type Error struct {
 
 // FlowArtifacts contains flow-level artifact paths.
 type FlowArtifacts struct {
-	Video           string           `json:"video,omitempty"`
+	Video string `json:"video,omitempty"`
+	// VideoStartTime is when the recording started, so a step's start time
+	// can be placed on the video. Within about a second: a recorder takes a
+	// moment to produce its first frame.
+	VideoStartTime  *time.Time       `json:"videoStartTime,omitempty"`
 	VideoTimestamps []VideoTimestamp `json:"videoTimestamps,omitempty"`
 	DeviceLog       string           `json:"deviceLog,omitempty"`
 	AppLog          string           `json:"appLog,omitempty"`

@@ -313,6 +313,7 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	// 9. Create driver
 	wdaDrv := wdadriver.NewDriver(client, platformInfo, udid)
 	wdaDrv.SetAppFile(cfg.AppFile)
+	client.SetLaunchEnv(cfg.LaunchEnv)
 
 	// Cleanup function
 	cleanup := stopWDA

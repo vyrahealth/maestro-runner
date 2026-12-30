@@ -206,6 +206,14 @@ MAESTRO_RUNNER_NO_UPDATE_CHECK=1 to skip the check; on CI the notice is not prin
 			Usage: "Disable automatic Flutter VM Service fallback",
 		},
 		&cli.BoolFlag{
+			Name:  "apksim-spare",
+			Usage: "apksim with the default (DeviceLab) driver: keep a second instance standing by with the app's data clean, so a launchApp or clearState that clears state switches to it at once. Faster for suites that clear state often; uses the memory of a second instance.",
+		},
+		&cli.BoolFlag{
+			Name:  "apksim-fast-idle",
+			Usage: "apksim with the default (DeviceLab) driver: do not wait for animations that leave the screen's elements unchanged. Faster, but a tap can land in the middle of a screen transition; use only for apps without animated transitions.",
+		},
+		&cli.BoolFlag{
 			Name:  "android-tcp-forward",
 			Usage: "Force TCP-to-TCP adb forward for Android drivers (auto-enabled when $DEVICEFARM_DEVICE_UDID is set; needed on AWS Device Farm and similar sandboxes that block localfilesystem:/localabstract: forwards)",
 		},
@@ -618,17 +626,18 @@ type RunConfig struct {
 	NewCommandTimeout int
 
 	// Driver settings
-	WaitForIdleTimeout int    // Wait for device idle in ms (0 = disabled, default 200)
-	ConditionTimeout   int    // Default timeout (ms) for when:/while: condition checks (default 1000)
-	FindTimeout        int    // Default element find timeout (ms) for steps without one (0 = driver default)
-	DisableAnimations  bool   // Switch device animations off for the run (--disable-animations / workspace)
-	Insecure           bool   // Skip TLS verification for runScript http.* (--insecure)
-	StepDelay          int    // Pause between top-level steps in ms (0 = none)
-	TypingFrequency    int    // WDA typing frequency in keys/sec (0 = use WDA default of 60)
-	TeamID             string // Apple Development Team ID for WDA code signing
-	WDABundleID        string // Custom WDA bundle identifier
-	WDAURL             string // URL of a WDA that is already running (--wda-url)
-	ReuseWDA           bool   // Keep WDA running between runs and reuse it (--reuse-wda)
+	WaitForIdleTimeout int               // Wait for device idle in ms (0 = disabled, default 200)
+	ConditionTimeout   int               // Default timeout (ms) for when:/while: condition checks (default 1000)
+	FindTimeout        int               // Default element find timeout (ms) for steps without one (0 = driver default)
+	DisableAnimations  bool              // Switch device animations off for the run (--disable-animations / workspace)
+	Insecure           bool              // Skip TLS verification for runScript http.* (--insecure)
+	StepDelay          int               // Pause between top-level steps in ms (0 = none)
+	TypingFrequency    int               // WDA typing frequency in keys/sec (0 = use WDA default of 60)
+	TeamID             string            // Apple Development Team ID for WDA code signing
+	WDABundleID        string            // Custom WDA bundle identifier
+	WDAURL             string            // URL of a WDA that is already running (--wda-url)
+	LaunchEnv          map[string]string // Environment for every launch the runner makes on WDA (--launch-env)
+	ReuseWDA           bool              // Keep WDA running between runs and reuse it (--reuse-wda)
 
 	// Emulator/Simulator management
 	StartEmulator     string // AVD name to start (e.g., Pixel_7_API_33)
@@ -646,6 +655,10 @@ type RunConfig struct {
 
 	// Flutter
 	NoFlutterFallback bool // Disable automatic Flutter VM Service fallback
+
+	// apksim, DeviceLab agent inside the app
+	ApksimSpare    bool // keep a second instance standing by for clearState
+	ApksimFastIdle bool // the idle check does not wait for animations
 
 	// Android driver — TCP forward override
 	// Forces TCP-to-TCP adb forward instead of the Unix-socket forward
@@ -856,6 +869,11 @@ func runTest(c *cli.Context) error {
 		appID = workspaceConfig.AppID
 	}
 
+	launchEnv, err := parseLaunchEnv(takeValues(c, "launch-env"))
+	if err != nil {
+		return err
+	}
+
 	// Build run configuration
 	cfg := &RunConfig{
 		FlowPaths:          c.Args().Slice(),
@@ -898,6 +916,7 @@ func runTest(c *cli.Context) error {
 		TeamID:             getString("team-id"),
 		WDABundleID:        getString("wda-bundle-id"),
 		WDAURL:             getString("wda-url"),
+		LaunchEnv:          launchEnv,
 		ReuseWDA:           getBool("reuse-wda"),
 		StartEmulator:      getString("start-emulator"),
 		StartSimulator:     getString("start-simulator"),
@@ -908,6 +927,8 @@ func runTest(c *cli.Context) error {
 		NoAppInstall:       getBool("no-app-install"),
 		NoDriverInstall:    getBool("no-driver-install"),
 		NoFlutterFallback:  getBool("no-flutter-fallback"),
+		ApksimSpare:        getBool("apksim-spare"),
+		ApksimFastIdle:     getBool("apksim-fast-idle"),
 		AndroidTCPForward:  getBool("android-tcp-forward"),
 		Artifacts:          parseArtifactMode(getString("artifacts")),
 		UpdateScreenshots:  getBool("update-screenshots"),
@@ -1427,11 +1448,22 @@ func validateAndParseFlows(cfg *RunConfig) ([]flow.Flow, error) {
 	var allTestCases []string
 	var allErrors []error
 
+	var warnings []string
+	// A flow listed in its workspace's executionOrder.flowsOrder, by path.
+	sequences := make(map[string]*flow.Sequence)
+
 	for _, path := range cfg.FlowPaths {
 		result := v.Validate(path)
 		allTestCases = append(allTestCases, result.TestCases...)
 		allErrors = append(allErrors, result.Errors...)
+		warnings = append(warnings, result.Warnings...)
 		cfg.TelemetryFlowPaths = append(cfg.TelemetryFlowPaths, result.FlowPaths...)
+		if len(result.Sequence) > 0 {
+			seq := &flow.Sequence{StopOnFailure: result.SequenceStopsOnFailure}
+			for _, file := range result.Sequence {
+				sequences[file] = seq
+			}
+		}
 	}
 
 	if len(allErrors) > 0 {
@@ -1459,7 +1491,16 @@ func validateAndParseFlows(cfg *RunConfig) ([]flow.Flow, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to parse %s: %w", path, err)
 		}
+		f.Sequence = sequences[path]
 		flows = append(flows, *f)
+	}
+
+	for _, w := range warnings {
+		logger.Warn("%s", w)
+		fmt.Printf("  %s\u26a0%s  %s\n", color(colorYellow), color(colorReset), w)
+	}
+	if len(sequences) > 0 {
+		printSetupSuccess(fmt.Sprintf("%d flow(s) run first, in the order config.yaml's executionOrder lists", len(sequences)))
 	}
 
 	return flows, nil
@@ -1790,7 +1831,7 @@ func executeSingleDevice(cfg *RunConfig, flows []flow.Flow) (*executor.RunResult
 
 	logger.Info("Driver created: %s on %s", driver.GetPlatformInfo().Platform, driver.GetPlatformInfo().DeviceName)
 
-	driverName := resolveDriverName(cfg, cfg.Platform)
+	driverName := reportedDriverName(cfg, cfg.Platform, driver)
 	deviceInfo := buildDeviceReport(driver)
 
 	if cfg.Record {
@@ -1847,7 +1888,7 @@ func executeSingleDevice(cfg *RunConfig, flows []flow.Flow) (*executor.RunResult
 //	    result, _ := cli.ExecuteFlowWithDriver(driver, cfg, *f)
 //	}
 func ExecuteFlowWithDriver(driver core.Driver, cfg *RunConfig, f flow.Flow) (*executor.RunResult, error) {
-	driverName := resolveDriverName(cfg, cfg.Platform)
+	driverName := reportedDriverName(cfg, cfg.Platform, driver)
 	deviceInfo := buildDeviceReport(driver)
 
 	if cfg.Record {
@@ -2191,12 +2232,15 @@ func (e *envValues) Serialize() string { return envValuesCopy }
 // takeEnvValues returns the -e values from the command or a parent, and
 // empties them: the flag value lives in the command definition, which
 // repeated runs in one process share.
-func takeEnvValues(c *cli.Context) []string {
+func takeEnvValues(c *cli.Context) []string { return takeValues(c, "env") }
+
+// takeValues is takeEnvValues for any repeatable flag declared with envValues.
+func takeValues(c *cli.Context, name string) []string {
 	for _, ctx := range c.Lineage() {
 		if ctx == nil {
 			continue
 		}
-		if v, ok := ctx.Generic("env").(*envValues); ok && v != nil && len(*v) > 0 {
+		if v, ok := ctx.Generic(name).(*envValues); ok && v != nil && len(*v) > 0 {
 			out := append([]string(nil), *v...)
 			*v = nil
 			return out
@@ -2557,8 +2601,7 @@ func checkDeviceAvailable(deviceID, platform string) error {
 		}
 
 		// Also verify device is connected via adb
-		cmd := exec.Command("adb", "-s", deviceID, "get-state")
-		output, err := cmd.Output()
+		output, err := adbQuery("-s", deviceID, "get-state")
 		if err != nil {
 			return fmt.Errorf("device not found or not connected")
 		}
@@ -3131,9 +3174,8 @@ func createAppiumWorkers(cfg *RunConfig, count int) ([]executor.DeviceWorker, []
 
 // createParallelRunner builds the parallel runner with config.
 func createParallelRunner(cfg *RunConfig, workers []executor.DeviceWorker, platform string) *executor.ParallelRunner {
-	driverName := resolveDriverName(cfg, platform)
-
 	firstDriver := workers[0].Driver
+	driverName := reportedDriverName(cfg, platform, firstDriver)
 	deviceInfo := buildDeviceReport(firstDriver)
 	deviceInfo.Name = fmt.Sprintf("%d devices", len(workers))
 	runnerConfig := executor.RunnerConfig{

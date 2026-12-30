@@ -57,6 +57,9 @@ func (d *AndroidDevice) DeviceLabDriverSocketPath() string {
 
 // StartDeviceLabDriver starts the DeviceLab Android Driver on the device.
 func (d *AndroidDevice) StartDeviceLabDriver(cfg DeviceLabDriverConfig) error {
+	if d.apksimAgent != nil {
+		return d.startApksimAgent(cfg)
+	}
 	// Check if driver APKs are installed
 	if ok, err := d.CheckInstalled(DeviceLabDriverServer); !ok {
 		return installCheckError("DeviceLab Android Driver", DeviceLabDriverServer, err)
@@ -212,7 +215,11 @@ func newDriverLogMarker() string {
 // marker, written synchronously before the launch, lets the reader
 // reject anything that is not this start's output (see driverOutput).
 // --no-hidden-api-checks lets the agent reach the accessibility node cache,
-// which it clears before reading the tree (public only from API 34).
+// which it clears before reading the tree (public only from API 34). The
+// option came with the hidden API checks in Android 9; below API 28
+// `am instrument` refuses it ("Unknown option") and there is nothing to
+// switch off, so the device's own shell leaves it out there. An SDK level
+// that cannot be read keeps the option.
 //
 // token (hex, so it needs no quoting) is the one the driver then requires of
 // every client; only the shell can start instrumentation, so no app on the
@@ -230,7 +237,8 @@ func deviceLabStartCommand(marker, token string, bindAll bool) string {
 	}
 	return fmt.Sprintf(
 		"rm -f %[1]s; echo '%[2]s' > %[1]s; "+
-			"nohup am instrument -w --no-hidden-api-checks%[5]s %[3]s/%[4]s >> %[1]s 2>&1 &",
+			"F=--no-hidden-api-checks; [ \"$(getprop ro.build.version.sdk)\" -lt 28 ] 2>/dev/null && F=; "+
+			"nohup am instrument -w $F%[5]s %[3]s/%[4]s >> %[1]s 2>&1 &",
 		deviceLabDriverLog,
 		marker,
 		DeviceLabDriverTest,
@@ -397,6 +405,9 @@ func (d *AndroidDevice) setupDeviceLabTCPForward(cfg DeviceLabDriverConfig) erro
 
 // StopDeviceLabDriver stops the DeviceLab Android Driver.
 func (d *AndroidDevice) StopDeviceLabDriver() error {
+	if d.apksimAgent != nil {
+		return d.stopApksimAgent()
+	}
 	// Force stop packages
 	if _, err := d.Shell("am force-stop " + DeviceLabDriverServer); err != nil {
 		logger.Warn("failed to force-stop %s: %v", DeviceLabDriverServer, err)

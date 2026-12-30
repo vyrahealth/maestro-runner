@@ -40,6 +40,16 @@ type Client struct {
 	// hardware-keyboard Clear key (useClearTextShortcut false). On for a
 	// simulator only; NewDriver sets it from the device.
 	typedClear bool
+
+	// launchEnv is added to the environment of every app launch (--launch-env).
+	launchEnv map[string]string
+}
+
+// SetLaunchEnv adds environment variables to every launch of an app from now
+// on: the launch that comes with a new session, and each LaunchAppWithArgs,
+// whose own environment wins for the same name.
+func (c *Client) SetLaunchEnv(env map[string]string) {
+	c.launchEnv = env
 }
 
 // SourceUnreadableSince returns the last page-source error when no read
@@ -142,9 +152,8 @@ func (c *Client) CreateSession(bundleID string, alertAction string) error {
 	if alertAction != "" {
 		alwaysMatch["defaultAlertAction"] = alertAction
 	}
-	// The session's first launch of the app gets the extra launch environment too.
-	if env := wdaLaunchEnv(); len(env) > 0 {
-		alwaysMatch["environment"] = env
+	if len(c.launchEnv) > 0 { // a new session launches the app
+		alwaysMatch["environment"] = c.launchEnv
 	}
 	caps := map[string]interface{}{
 		"capabilities": map[string]interface{}{
@@ -211,25 +220,6 @@ func (c *Client) CreateSession(bundleID string, alertAction string) error {
 	return nil
 }
 
-// wdaLaunchEnv is environment added to every launch of an app, read from
-// MAESTRO_WDA_LAUNCH_ENV as a JSON object of strings, e.g. {"NAME":"value"}.
-// It is for what every launch in a run needs and a flow cannot say, such as a
-// library search path on a real device. A flow's own launchApp environment
-// wins for the same name. A value that is not such an object is ignored with a
-// warning, because a half-read environment would be harder to spot.
-func wdaLaunchEnv() map[string]string {
-	v := os.Getenv("MAESTRO_WDA_LAUNCH_ENV")
-	if v == "" {
-		return nil
-	}
-	var env map[string]string
-	if err := json.Unmarshal([]byte(v), &env); err != nil {
-		logger.Warn("MAESTRO_WDA_LAUNCH_ENV is not a JSON object of strings, so it is ignored: %v", err)
-		return nil
-	}
-	return env
-}
-
 // wdaSnapshotMaxDepth is the WebDriverAgent accessibility-snapshot depth cap.
 // With a cap above 62, XCTest returns no elements at all for a screen nested
 // deeper than 62 levels, so a deep screen came back blank at the old default
@@ -244,6 +234,31 @@ func wdaSnapshotMaxDepth() int {
 		}
 	}
 	return defaultDepth
+}
+
+// gesture posts a coordinate gesture (a tap, press or drag at x,y) with
+// WebDriverAgent's snapshotMaxDepth at 1. WebDriverAgent makes the point an
+// XCUICoordinate on the app, and XCTest snapshots the app down to
+// snapshotMaxDepth before it touches, though the touch needs only the app's
+// frame. On a heavy screen that snapshot takes seconds on a real iPhone,
+// before every touch: from a long live list a /wda/tap took
+// 3.5-4.1 s at depth 50 on an iPhone 13 (iOS 18) and 0.9 s at depth 1, and on
+// iOS 17 each such tap froze the app for seconds. The depth goes back to
+// wdaSnapshotMaxDepth() after the gesture, so finds and page sources still
+// see the whole tree. If WebDriverAgent refuses the setting, the gesture goes
+// as before.
+func (c *Client) gesture(path string, body map[string]interface{}) error {
+	lowered := c.UpdateSettings(map[string]interface{}{"snapshotMaxDepth": 1}) == nil
+	_, err := c.post(c.sessionPath(path), body)
+	if lowered {
+		depth := map[string]interface{}{"snapshotMaxDepth": wdaSnapshotMaxDepth()}
+		if restoreErr := c.UpdateSettings(depth); restoreErr != nil {
+			if restoreErr = c.UpdateSettings(depth); restoreErr != nil {
+				logger.Warn("WDA: snapshotMaxDepth stayed 1 after a gesture, so finds see only the app: %v", restoreErr)
+			}
+		}
+	}
+	return err
 }
 
 // UpdateSettings updates WDA session settings.
@@ -318,13 +333,13 @@ func (c *Client) LaunchAppWithArgs(bundleID string, arguments []string, environm
 	if len(arguments) > 0 {
 		body["arguments"] = arguments
 	}
-	if extra := wdaLaunchEnv(); len(extra) > 0 {
-		merged := make(map[string]string, len(extra)+len(environment))
-		for k, v := range extra {
-			merged[k] = v
+	if len(c.launchEnv) > 0 {
+		merged := make(map[string]string, len(c.launchEnv)+len(environment))
+		for name, value := range c.launchEnv {
+			merged[name] = value
 		}
-		for k, v := range environment {
-			merged[k] = v
+		for name, value := range environment {
+			merged[name] = value
 		}
 		environment = merged
 	}
@@ -410,11 +425,10 @@ func (c *Client) ActivateApp(bundleID string) error {
 
 // Tap performs a tap at coordinates.
 func (c *Client) Tap(x, y float64) error {
-	_, err := c.post(c.sessionPath("/wda/tap"), map[string]interface{}{
+	return c.gesture("/wda/tap", map[string]interface{}{
 		"x": x,
 		"y": y,
 	})
-	return err
 }
 
 // TouchTap is a tap as Maestro makes one on iOS: a finger down at the point,
@@ -441,21 +455,19 @@ func (c *Client) TouchTap(x, y float64) error {
 
 // DoubleTap performs a double tap at coordinates.
 func (c *Client) DoubleTap(x, y float64) error {
-	_, err := c.post(c.sessionPath("/wda/doubleTap"), map[string]interface{}{
+	return c.gesture("/wda/doubleTap", map[string]interface{}{
 		"x": x,
 		"y": y,
 	})
-	return err
 }
 
 // LongPress performs a long press at coordinates.
 func (c *Client) LongPress(x, y float64, durationSec float64) error {
-	_, err := c.post(c.sessionPath("/wda/touchAndHold"), map[string]interface{}{
+	return c.gesture("/wda/touchAndHold", map[string]interface{}{
 		"x":        x,
 		"y":        y,
 		"duration": durationSec,
 	})
-	return err
 }
 
 // swipeMoveMs is how long the finger takes to travel from start to end.
@@ -485,7 +497,7 @@ func (c *Client) pointerDrag(fromX, fromY, toX, toY float64, moveMs, restMs int)
 	if restMs < 0 {
 		restMs = 0
 	}
-	_, err := c.post(c.sessionPath("/actions"), map[string]interface{}{
+	return c.gesture("/actions", map[string]interface{}{
 		"actions": []interface{}{
 			map[string]interface{}{
 				"type":       "pointer",
@@ -501,7 +513,6 @@ func (c *Client) pointerDrag(fromX, fromY, toX, toY float64, moveMs, restMs int)
 			},
 		},
 	})
-	return err
 }
 
 // maestroSwipeMoveMs is how long the finger travels in Maestro's iOS swipe,
@@ -544,14 +555,13 @@ func (c *Client) PointerSwipe(fromX, fromY, toX, toY float64, durationMs int) er
 // pressDurationSec is the hold before the move — the lift gesture reorder UIs
 // wait for. XCUITest paces the move itself; the drag speed is not ours to set.
 func (c *Client) DragFromTo(fromX, fromY, toX, toY, pressDurationSec float64) error {
-	_, err := c.post(c.sessionPath("/wda/dragfromtoforduration"), map[string]interface{}{
+	return c.gesture("/wda/dragfromtoforduration", map[string]interface{}{
 		"fromX":    fromX,
 		"fromY":    fromY,
 		"toX":      toX,
 		"toY":      toY,
 		"duration": pressDurationSec,
 	})
-	return err
 }
 
 // Input

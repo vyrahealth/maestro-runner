@@ -4,7 +4,6 @@ package executor
 import (
 	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime/debug"
 	"sync"
@@ -142,8 +141,8 @@ func New(driver core.Driver, cfg RunnerConfig) *Runner {
 
 // Run executes all flows and generates reports.
 func (r *Runner) Run(ctx context.Context, flows []flow.Flow) (*RunResult, error) {
-	// Expand suites into individual test case flows
-	expandedFlows := flowsToRun(flows)
+	// Split suite files (suite: true) into their test case flows
+	expandedFlows := expandSuites(flows)
 
 	// Build report skeleton
 	builderCfg := report.BuilderConfig{
@@ -225,6 +224,7 @@ func (r *Runner) executeFlows(ctx context.Context, flows []flow.Flow, flowDetail
 	results := make([]FlowResult, len(flows))
 
 	totalFlows := len(flows)
+	gate := newSequenceGate()
 	if r.config.Parallelism <= 0 {
 		// Sequential execution
 		for i := range flows {
@@ -238,7 +238,12 @@ func (r *Runner) executeFlows(ctx context.Context, flows []flow.Flow, flowDetail
 				}
 				continue
 			}
+			if skipped, ok := gate.skip(&flows[i], &flowDetails[i], indexWriter); ok {
+				results[i] = skipped
+				continue
+			}
 			results[i] = r.executeFlow(ctx, flows[i], &flowDetails[i], indexWriter, i, totalFlows)
+			gate.record(&flows[i], results[i])
 		}
 	} else {
 		// Parallel execution with semaphore
@@ -353,49 +358,35 @@ func (r *Runner) buildRunResult(flowResults []FlowResult) *RunResult {
 	return result
 }
 
-// flowsToRun is the list Run executes: the flows with every suite expanded,
-// unless MAESTRO_NO_SUITE_EXPANSION is set.
-//
-// Maestro has no suites. To Maestro a flow made only of runFlow steps is one
-// flow that runs its subflows in order, in one context: each runFlow's env
-// expands against the calling flow's env, and a subflow's `output` reaches the
-// steps after it. Expanded, the same file becomes one flow per runFlow, run with
-// the step's env as written, so `API_BASE_URL: ${API_BASE_URL}` arrives
-// unexpanded and a later part runs without the account the first part signed in
-// to. The switch keeps Maestro's reading for a suite written for Maestro.
-func flowsToRun(flows []flow.Flow) []flow.Flow {
-	if os.Getenv("MAESTRO_NO_SUITE_EXPANSION") != "" {
-		return flows
-	}
-	return expandSuites(flows)
-}
-
 // expandSuites expands suite files into individual test case flows.
-// A suite is a flow that only contains runFlow steps - each runFlow becomes a separate flow.
-// Non-suite flows pass through unchanged.
+// A suite is a flow whose header says `suite: true` and that only contains runFlow steps of files
+// (flow.IsSuite) - each runFlow becomes a separate flow. Other flows pass through unchanged: a flow made
+// only of runFlow steps without the key is one flow, as in Maestro. Each case is logged, so a run that
+// splits a file, or does not, says why.
 func expandSuites(flows []flow.Flow) []flow.Flow {
 	var expanded []flow.Flow
 
 	for _, f := range flows {
 		if !f.IsSuite() {
-			// Not a suite, keep as-is
+			switch problem := f.SuiteProblem(); {
+			case f.Config.Suite:
+				logger.Warn("%s has suite: true, but %s: running it as one flow", f.SourcePath, problem)
+			case problem == "":
+				logger.Info("%s is made only of runFlow steps: running it as one flow (suite: true in its header runs each as a flow of its own)", f.SourcePath)
+			}
 			expanded = append(expanded, f)
 			continue
 		}
 
-		// Suite detected - expand each runFlow into a separate flow
+		// Suite - expand each runFlow into a separate flow
 		testCases := f.GetTestCases()
+		logger.Info("%s has suite: true: running its %d runFlow files as separate flows", f.SourcePath, len(testCases))
 		suiteDir := ""
 		if f.SourcePath != "" {
 			suiteDir = filepath.Dir(f.SourcePath)
 		}
 
 		for _, tc := range testCases {
-			if tc.File == "" {
-				// Inline runFlow (no file), skip expansion
-				continue
-			}
-
 			// Resolve the file path relative to suite location
 			tcPath := tc.File
 			if suiteDir != "" && !filepath.IsAbs(tcPath) {
@@ -407,6 +398,7 @@ func expandSuites(flows []flow.Flow) []flow.Flow {
 			if err != nil {
 				// If we can't parse, create a placeholder that will fail
 				expanded = append(expanded, flow.Flow{
+					Sequence:   f.Sequence,
 					SourcePath: tcPath,
 					Config: flow.Config{
 						Name: tc.File,
@@ -414,6 +406,11 @@ func expandSuites(flows []flow.Flow) []flow.Flow {
 					Steps: []flow.Step{},
 				})
 				continue
+			}
+
+			// A part runs as a flow of its own and is not split again.
+			if tcFlow.Config.Suite {
+				logger.Warn("%s has suite: true, but it is a part of the suite %s: running it as one flow (suite: true splits only a top-level flow file)", tcPath, f.SourcePath)
 			}
 
 			// Inherit appId/url from suite if not set in test case
@@ -445,6 +442,7 @@ func expandSuites(flows []flow.Flow) []flow.Flow {
 				}
 			}
 
+			tcFlow.Sequence = f.Sequence
 			expanded = append(expanded, *tcFlow)
 		}
 	}

@@ -1,7 +1,6 @@
 package wda
 
 import (
-	"bytes"
 	"os"
 	"time"
 
@@ -9,43 +8,6 @@ import (
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
 )
-
-// WaitUntilScreenIsStatic waits up to timeoutMs for two screenshots in a row
-// to be the same, and reports whether they were. It is how Maestro waits for
-// the screen on iOS (IOSDriver.kt:490-507): its runner compares the SHA-256 of
-// two screenshots (ScreenDiffHandler.swift:16-21), so any difference at all is
-// a screen still changing, and the bytes are compared here the same way. Each
-// screenshot is compared with the one before it, so a still screen costs two.
-// A screenshot that fails ends the wait, since nothing more can be learned.
-// Each wait logs what it took, so a device whose screenshots never repeat
-// byte for byte shows up as waits that always run to the limit.
-func (d *Driver) WaitUntilScreenIsStatic(timeoutMs int) bool {
-	start := time.Now()
-	deadline := start.Add(time.Duration(timeoutMs) * time.Millisecond)
-	prev, err := d.client.Screenshot()
-	shots := 1
-	for err == nil && time.Now().Before(deadline) {
-		var next []byte
-		next, err = d.client.Screenshot()
-		shots++
-		if err == nil && len(next) > 0 && bytes.Equal(prev, next) {
-			logger.Debug("[wda] screen still after %d screenshots (%dms)", shots, time.Since(start).Milliseconds())
-			return true
-		}
-		prev = next
-	}
-	if err != nil {
-		logger.Debug("[wda] screen settle: screenshot failed: %v", err)
-	} else {
-		logger.Debug("[wda] screen still changing after %d screenshots (%dms)", shots, time.Since(start).Milliseconds())
-	}
-	return false
-}
-
-// screenSettleLimitMs is how long the screen gets to hold still with
-// MAESTRO_WDA_SETTLE set (IOSDriver.kt:692). A variable so tests can shorten
-// it.
-var screenSettleLimitMs = 3000
 
 // A tapped element gets this long to stop moving, read this often
 // (Maestro.kt:788-789).
@@ -61,6 +23,13 @@ func settleOn() bool {
 	return os.Getenv("MAESTRO_WDA_SETTLE") != ""
 }
 
+// screenHeldStill waits for two identical screenshots, Maestro's 3 s at most
+// (IOSDriver.kt:692), and reports whether they came.
+func (d *Driver) screenHeldStill() bool {
+	_, still, _ := d.waitForStillScreen(screenSettleLimit)
+	return still
+}
+
 // settleBefore waits for the screen to hold still before a swipe or a scroll,
 // as Maestro's iOS driver does before every swipe (IOSDriver.kt:269). Element
 // taps wait after their lookup instead (settleBeforeTap).
@@ -70,7 +39,7 @@ func (d *Driver) settleBefore(step flow.Step) {
 	}
 	switch step.(type) {
 	case *flow.SwipeStep, *flow.ScrollStep:
-		d.WaitUntilScreenIsStatic(screenSettleLimitMs)
+		d.settleScreen()
 	}
 }
 
@@ -110,7 +79,7 @@ func (d *Driver) settleAfter(step flow.Step, result *core.CommandResult) {
 		*flow.InputTextStep, *flow.InputRandomStep, *flow.PasteTextStep, *flow.EraseTextStep,
 		*flow.PressKeyStep, *flow.HideKeyboardStep, *flow.BackStep, *flow.OpenLinkStep,
 		*flow.SetOrientationStep:
-		d.WaitUntilScreenIsStatic(screenSettleLimitMs)
+		d.settleScreen()
 	}
 }
 
@@ -124,7 +93,7 @@ func (d *Driver) settleBeforeTap(sel flow.Selector, info *core.ElementInfo) *cor
 	if !settleOn() || info == nil {
 		return info
 	}
-	if d.WaitUntilScreenIsStatic(screenSettleLimitMs) && !d.recentScroll {
+	if d.screenHeldStill() && !d.recentScroll {
 		return info
 	}
 	info.Bounds = d.restingBounds(sel, info)
