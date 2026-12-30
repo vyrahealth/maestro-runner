@@ -450,7 +450,7 @@ func (d *Driver) findTapCandidate(sel flow.Selector, optional bool, stepTimeoutM
 	}
 
 	// Index selectors need page source (native APIs return single match)
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElementWithOptions(sel, optional, stepTimeoutMs, true, false)
 	}
 
@@ -578,7 +578,7 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 	}
 
 	// Handle index selectors via page source (need all matches to pick Nth)
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElementByPageSourceWithContext(ctx, sel)
 	}
 
@@ -666,7 +666,7 @@ func (d *Driver) findElementOnce(sel flow.Selector) (*uiautomator2.Element, *cor
 	}
 
 	// Handle index selectors with single page source fetch (need all matches to pick Nth)
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElementByPageSourceOnce(sel)
 	}
 
@@ -931,11 +931,14 @@ func (d *Driver) resolveRelativeSelector(sel flow.Selector) (*core.ElementInfo, 
 			}
 		} else {
 			// Simple anchor - use FilterBySelector
-			picked, err := core.PickAnchor(FilterBySelector(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
+			picked, err := core.PickAnchor(anchorMatches(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
 			if err != nil {
 				return nil, err
 			}
 			anchors = picked
+			if filterType == filterChildOf && strings.TrimSpace(anchorSelector.Index) == "" && !anchorSelector.HasElementCriteria() && len(anchorSelector.ContainsDescendants) > 0 {
+				anchors = core.NearestAnchorsFirst(anchors, elementParent)
+			}
 		}
 	}
 
@@ -1034,11 +1037,14 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 			}
 		} else {
 			// Simple anchor - use FilterBySelector
-			picked, err := core.PickAnchor(FilterBySelector(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
+			picked, err := core.PickAnchor(anchorMatches(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
 			if err != nil {
 				return nil, nil, err
 			}
 			anchors = picked
+			if filterType == filterChildOf && strings.TrimSpace(anchorSelector.Index) == "" && !anchorSelector.HasElementCriteria() && len(anchorSelector.ContainsDescendants) > 0 {
+				anchors = core.NearestAnchorsFirst(anchors, elementParent)
+			}
 		}
 	}
 

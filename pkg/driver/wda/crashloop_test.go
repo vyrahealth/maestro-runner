@@ -2,6 +2,8 @@ package wda
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -22,9 +24,7 @@ func TestIsAppDeathError(t *testing.T) {
 		{"app not running", &core.CommandResult{Message: "Application is not running"}, true},
 		{"session lost", &core.CommandResult{Error: fmt.Errorf("session does not exist")}, true},
 		{"invalid session", &core.CommandResult{Error: fmt.Errorf("invalid session id")}, true},
-		// A dropped or refused connection is WDA or the link, not the app.
-		{"connection refused", &core.CommandResult{Message: "post failed: connection refused"}, false},
-		{"connection reset", &core.CommandResult{Error: fmt.Errorf("read tcp: connection reset by peer")}, false},
+		{"connection refused", &core.CommandResult{Message: "post failed: connection refused"}, true},
 		{"unrelated error", &core.CommandResult{Message: "element not found: id=submit"}, false},
 		{"successful result", &core.CommandResult{Success: true, Message: "Tapped on element"}, false},
 		{"case insensitive", &core.CommandResult{Message: "APPLICATION DIED unexpectedly"}, true},
@@ -128,29 +128,36 @@ func TestTrackCrashLoop_UnrelatedErrorsDoNotCount(t *testing.T) {
 	}
 }
 
-// The latch belongs to the flow that tripped it. Maestro has nothing like
-// it, and with it set for the life of the process every step of every later
-// flow failed at once, whatever that flow did.
-func TestPrepareForFlowResetsCrashLoop(t *testing.T) {
-	server := mockWDAServerForDriver()
+// The abort belongs to the flow whose app kept dying. The next flow on the
+// same driver launches the app again and must run its own steps; a count left
+// over from the flow before it must not shorten its own.
+func TestCrashLoopEndsWithItsFlow(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		jsonResponse(w, map[string]interface{}{"status": 0})
+	}))
 	defer server.Close()
 	d := createTestDriver(server)
+	died := &core.CommandResult{Error: fmt.Errorf("Application is not running")}
 
 	for i := 0; i < crashLoopThreshold; i++ {
-		d.trackCrashLoop(&core.CommandResult{Message: "Application is not running"})
+		d.trackCrashLoop(died)
 	}
-	if d.crashAbortReason == "" {
-		t.Fatal("setup: the latch should have tripped")
-	}
-	if res := d.Execute(&flow.TapOnPointStep{X: 10, Y: 10}); res.Success {
-		t.Fatal("setup: a tripped latch should fail the step")
+	step := &flow.InputTextStep{} // empty text passes without the device
+	if res := d.Execute(step); res.Success || !strings.Contains(res.Message, "crashing on launch") {
+		t.Fatalf("the rest of the flow must stop with the diagnosis, got: %+v", res)
 	}
 
-	d.PrepareForFlow(nil)
-	if d.crashAbortReason != "" || d.appDeathCount != 0 {
-		t.Fatalf("PrepareForFlow left the latch set: %q, %d deaths", d.crashAbortReason, d.appDeathCount)
+	d.PrepareForFlow([]flow.Step{&flow.LaunchAppStep{}})
+	if res := d.Execute(step); !res.Success {
+		t.Fatalf("the next flow was aborted too: %s", res.Message)
 	}
-	if res := d.Execute(&flow.TapOnPointStep{X: 10, Y: 10}); !res.Success {
-		t.Errorf("the next flow's first step failed: %s", res.Message)
+
+	for i := 0; i < crashLoopThreshold-1; i++ {
+		d.trackCrashLoop(died)
+	}
+	d.PrepareForFlow(nil)
+	d.trackCrashLoop(died)
+	if d.crashAbortReason != "" {
+		t.Error("deaths counted in the flow before tripped this one's abort")
 	}
 }

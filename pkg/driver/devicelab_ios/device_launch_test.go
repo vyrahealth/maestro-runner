@@ -65,7 +65,7 @@ func decodeXctestrun(t *testing.T, raw []byte) map[string]interface{} {
 }
 
 func TestRenderDeviceXctestrunInjectsPort(t *testing.T) {
-	out, err := renderDeviceXctestrun([]byte(sampleXctestrun), 22517, agentBundleIDs(""))
+	out, err := renderXctestrun([]byte(sampleXctestrun), 22517, agentBundleIDs(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestRenderDeviceXctestrunInjectsPort(t *testing.T) {
 }
 
 func TestRenderDeviceXctestrunCustomBundleID(t *testing.T) {
-	out, err := renderDeviceXctestrun([]byte(sampleXctestrun), 22100, agentBundleIDs("com.jane.agent"))
+	out, err := renderXctestrun([]byte(sampleXctestrun), 22100, agentBundleIDs("com.jane.agent"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,11 +109,11 @@ func TestRenderDeviceXctestrunCustomBundleID(t *testing.T) {
 }
 
 func TestRenderDeviceXctestrunRejectsBadInput(t *testing.T) {
-	if _, err := renderDeviceXctestrun([]byte("junk"), 1, agentBundleIDs("")); err == nil {
+	if _, err := renderXctestrun([]byte("junk"), 1, agentBundleIDs("")); err == nil {
 		t.Error("garbage should not render")
 	}
 	empty := `<plist version="1.0"><dict><key>__xctestrun_metadata__</key><dict/></dict></plist>`
-	if _, err := renderDeviceXctestrun([]byte(empty), 1, agentBundleIDs("")); err == nil {
+	if _, err := renderXctestrun([]byte(empty), 1, agentBundleIDs("")); err == nil {
 		t.Error("an xctestrun without a test target should be rejected")
 	}
 }
@@ -146,7 +146,7 @@ func TestBundledDeviceXctestrunRenders(t *testing.T) {
 	if err != nil {
 		t.Skip("no bundled device agent in this checkout")
 	}
-	out, err := renderDeviceXctestrun(raw, 22444, agentBundleIDs(""))
+	out, err := renderXctestrun(raw, 22444, agentBundleIDs(""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,12 +170,13 @@ func TestCheckDeviceLog(t *testing.T) {
 		{"Unable to launch dev.devicelab.agent.uitests.xctrunner because it has an invalid code signature, inadequate entitlements or its profile has not been explicitly trusted by the user.", "Trust", true},
 		{"error: Developer Mode disabled", "Developer Mode", true},
 		{"The device is locked.", "unlock", true},
+		{"Failed to start remote service \"com.apple.mobile.notification_proxy\" on device. The device is passcode protected.\nTesting started\n", "unlock", true},
 		{"ERROR: 0xe8008015 A valid provisioning profile for this executable was not found.", "re-sign", true},
 		{"2026-09-29 xcodebuild[1:2] xcodebuild: error: Unable to find a device matching the provided destination specifier", "xcodebuild: error:", true},
 		{"Testing failed:\n\tDevicelabIOSAgentUITests-Runner (123) encountered an error", "test session failed", false},
 	}
 	for _, c := range cases {
-		err := checkDeviceLog(c.log)
+		err := checkDeviceLog(c.log, true)
 		if c.want == "" {
 			if err != nil {
 				t.Errorf("checkDeviceLog(%q) = %v, want nil", c.log, err)
@@ -193,6 +194,23 @@ func TestCheckDeviceLog(t *testing.T) {
 		if wrapped := withLog(err, "/tmp/x.log"); errors.As(wrapped, &perm) != c.permanent || !strings.Contains(wrapped.Error(), "/tmp/x.log") {
 			t.Errorf("withLog changed %q: %v", c.log, wrapped)
 		}
+	}
+}
+
+// Xcode 16 logs "passcode protected" for unlocked iOS 17+ devices while the
+// session starts fine; while xcodebuild runs that line must not end the wait.
+func TestCheckDeviceLogIgnoresLockWhileRunning(t *testing.T) {
+	logs := []string{
+		"DTDKRemoteDeviceConnection: Failed to start remote service \"com.apple.mobile.notification_proxy\" on device. Error: ... \"The device is passcode protected.\"\nTesting started\n",
+		"The device is locked.",
+	}
+	for _, l := range logs {
+		if err := checkDeviceLog(l, false); err != nil {
+			t.Errorf("checkDeviceLog(%q, running) = %v, want nil", l, err)
+		}
+	}
+	if err := checkDeviceLog("error: Developer Mode disabled", false); err == nil {
+		t.Error("other permanent failures must still stop the wait while xcodebuild runs")
 	}
 }
 
@@ -346,6 +364,19 @@ func TestDeviceLaunchAppStopAppFalseActivatesRunningApp(t *testing.T) {
 		}
 		if got := strings.Join(actions, ","); got != "state,"+tc.want {
 			t.Fatalf("%s: app actions = %s, want state,%s", tc.state, got, tc.want)
+		}
+	}
+}
+
+func TestRenderDeviceXctestrunStopsScreenRecording(t *testing.T) {
+	out, err := renderXctestrun([]byte(sampleXctestrun), 22517, agentBundleIDs(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := decodeXctestrun(t, out)
+	for key, want := range agentCaptureSettings {
+		if got := target[key]; got != want {
+			t.Errorf("%s = %v, want %s", key, got, want)
 		}
 	}
 }

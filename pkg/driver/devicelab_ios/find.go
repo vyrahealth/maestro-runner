@@ -34,13 +34,27 @@ var errNotFound = errors.New("element not found")
 // lookup asks the agent once. Plain selectors go through `find` (coarse match
 // on the device, candidates only); relative selectors need their anchors and
 // the parent links, so they take the whole on-screen tree.
+//
+// The tree leaves out what is behind a modal view. What the app draws on top
+// of one is read too only while the driver knows there is such a thing
+// (overModal), which a lookup that missed finds out: see findElement.
 func (d *Driver) lookup(sel flow.Selector, alerts bool) (*screen, error) {
+	return d.lookupOn(sel, alerts, d.overModal)
+}
+
+// lookupOn is lookup with the choice made by the caller: aboveModal asks the
+// agent to add what the app draws on top of a modal view, such as a sheet
+// added to the window over a presented view controller (#285). The agent
+// reads the screen twice for it, so it is not asked on every lookup. The
+// answer says whether anything was added, which sets overModal: while it is
+// set every lookup asks, and the first one that adds nothing clears it.
+func (d *Driver) lookupOn(sel flow.Selector, alerts, aboveModal bool) (*screen, error) {
 	var resp *Response
 	var err error
 	if hasRelative(sel) || sel.Width > 0 || sel.Height > 0 {
-		resp, err = d.call("snapshot", &Args{VisibleOnly: true, Alerts: alerts})
+		resp, err = d.call("snapshot", &Args{VisibleOnly: true, Alerts: alerts, AboveModal: aboveModal})
 	} else {
-		args := &Args{MinVisible: minVisible, Alerts: alerts}
+		args := &Args{MinVisible: minVisible, Alerts: alerts, AboveModal: aboveModal}
 		if sel.Text != "" {
 			args.Needles = core.LiteralNeedles(sel.Text)
 		}
@@ -52,12 +66,55 @@ func (d *Driver) lookup(sel flow.Selector, alerts bool) (*screen, error) {
 	if err != nil {
 		return nil, err
 	}
+	if aboveModal {
+		d.overModal = resp.Phases[aboveModalPhase] > 0
+	}
 	p := resp.payload()
 	return &screen{nodes: p.Nodes, width: p.ScreenW, height: p.ScreenH, snapshotID: resp.SnapshotID, truncated: p.Truncated}, nil
 }
 
+// aboveModalPhase is the agent's count, in a response's phases, of the
+// subtrees an aboveModal read added.
+const aboveModalPhase = "aboveModal"
+
+// aboveModalSchedule says which lookups of one wait ask for aboveModal: the
+// one after the first miss (a view already up is found on the second lookup),
+// then the first lookup past 1 s, 2 s, 4 s, 8 s… of waiting, so a view that
+// comes up later is found within about as long again as it took to appear.
+// A read due in the wait's last second is left to the one the caller makes
+// when the budget has run out.
+type aboveModalSchedule struct {
+	next time.Duration
+}
+
+// aboveModalFirstRecheck is when the doubling starts.
+const aboveModalFirstRecheck = time.Second
+
+func (s *aboveModalSchedule) due(attempt int, elapsed, budget time.Duration) bool {
+	if attempt == 0 {
+		s.next = aboveModalFirstRecheck
+		return false
+	}
+	if attempt == 1 {
+		return true
+	}
+	if elapsed < s.next || s.next >= budget-aboveModalFirstRecheck {
+		return false
+	}
+	for s.next <= elapsed {
+		s.next *= 2
+	}
+	return true
+}
+
 // findElement polls until sel matches an on-screen element or the budget runs
 // out. timeoutMs 0 takes the driver's default for required or optional steps.
+//
+// An element the app draws on top of a modal view is not in the plain tree.
+// Lookups ask for it (aboveModal) on a schedule, see aboveModalSchedule, and
+// once more when the budget has run out: a view that comes up while polling
+// is found soon after, and an element that is nowhere costs 6 such reads over
+// the default 17 s, not one per poll.
 func (d *Driver) findElement(sel flow.Selector, optional bool, timeoutMs int) (*Node, *screen, error) {
 	budget := d.findTimeout
 	if optional {
@@ -69,10 +126,13 @@ func (d *Driver) findElement(sel flow.Selector, optional bool, timeoutMs int) (*
 	start := time.Now()
 	deadline := start.Add(budget)
 	var lastErr error
+	lastLook := false
+	var schedule aboveModalSchedule
 	for attempt := 0; ; attempt++ {
 		// A system alert (a permission prompt) belongs to SpringBoard, not the
 		// app; include it after the first miss.
-		sc, err := d.lookup(sel, attempt > 0)
+		above := schedule.due(attempt, time.Since(start), budget) || d.overModal || lastLook
+		sc, err := d.lookupOn(sel, attempt > 0, above)
 		if err == nil {
 			if node, merr := pick(sc, sel); merr == nil {
 				logger.Debug("[devicelab-ios] found %s → %s %q vis=%.2f bounds %v (attempt %d)", describe(sel),
@@ -86,6 +146,10 @@ func (d *Driver) findElement(sel flow.Selector, optional bool, timeoutMs int) (*
 			lastErr = err
 		}
 		if time.Now().After(deadline) || d.context().Err() != nil {
+			if !above && !lastLook && d.context().Err() == nil {
+				lastLook = true
+				continue
+			}
 			if lastErr == nil {
 				lastErr = errNotFound
 			}

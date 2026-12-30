@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,11 +36,14 @@ type FlowRunner struct {
 	stepsFailed  int
 	stepsSkipped int
 
-	// Set when a runFlow's or runScript's when: skipped it; markInteraction
-	// consumes it
+	// Set when a runFlow's or runScript's when: skipped it: the step is
+	// reported skipped, and markInteraction consumes it
 	conditionSkipped bool
 	// Sub-command tracking for compound steps (runFlow, repeat, retry)
 	subCommands []report.Command
+	// live is the top-level compound step that runs now, whose steps go to
+	// the report as they start and end (liveSubs); nil between them.
+	live *liveSteps
 	// nestedArtifactSeq numbers failure artifacts captured for nested steps
 	// (runFlow / repeat / retry), which have no top-level command index.
 	nestedArtifactSeq int
@@ -60,7 +65,11 @@ func (fr *FlowRunner) Run() FlowResult {
 	logger.Info("Total steps: %d", len(fr.flow.Steps))
 
 	// Create flow writer for this flow's updates
-	fr.flowWriter = report.NewFlowWriter(fr.detail, fr.config.OutputDir, fr.indexWriter)
+	fr.flowWriter = newFlowWriter(fr.detail, fr.config.OutputDir, fr.indexWriter)
+	// A step that panics skips End below: Stop writes the running step's
+	// sub-commands as far as they got, once, and nothing is written for
+	// them after Run returns.
+	defer fr.flowWriter.Stop()
 
 	// Initialize script engine
 	fr.script = NewScriptEngine()
@@ -96,19 +105,7 @@ func (fr *FlowRunner) Run() FlowResult {
 		fr.script.SetPlatform(info.Platform)
 	}
 
-	// Apply flow config variables (takes precedence over CLI env)
-	// Expand the appId first so that `appId: ${APP_ID}` resolves using CLI -e values
-	if fr.flow.Config.AppID != "" {
-		expanded := fr.script.ExpandVariables(fr.flow.Config.AppID)
-		fr.flow.Config.AppID = expanded
-	}
-	if appID := fr.flow.Config.EffectiveAppID(); appID != "" {
-		fr.script.SetVariable("APP_ID", appID)
-	}
-	// Expand flow config env values to support ${VAR || "default"} syntax
-	for k, v := range fr.flow.Config.Env {
-		fr.script.SetVariable(k, fr.script.ExpandVariables(v))
-	}
+	fr.applyFlowConfigVariables()
 
 	// Default find timeout: the flow's commandTimeout, else --find-timeout,
 	// else the driver's own default (left untouched).
@@ -192,6 +189,7 @@ func (fr *FlowRunner) Run() FlowResult {
 			if err := recorder.StartScreenRecording(); err != nil {
 				logger.Warn("--record: %v — continuing without recording", err)
 			} else {
+				recordingStart := time.Now()
 				defer func() {
 					target := fr.flowWriter.RecordingTarget()
 					if err := recorder.StopScreenRecording(target); err != nil {
@@ -207,6 +205,7 @@ func (fr *FlowRunner) Run() FlowResult {
 						}
 						return
 					}
+					fr.flowWriter.SetVideoStart(recordingStart)
 					fr.flowWriter.SetVideo()
 				}()
 			}
@@ -237,18 +236,26 @@ func (fr *FlowRunner) Run() FlowResult {
 	flowCompleteRan := false
 	defer func() {
 		if !flowCompleteRan {
+			// The step that panicked left its steps live: the hooks'
+			// steps are not its own.
+			fr.live = nil
 			fr.runFlowCompleteHooks()
 		}
 	}()
 
 	// Execute onFlowStart hooks
 	if len(fr.flow.Config.OnFlowStart) > 0 {
+		fr.subCommands = nil
 		for _, step := range fr.flow.Config.OnFlowStart {
 			result := fr.executeNestedStep(step)
 			if !result.Success && !optionalFailure(step, result) {
 				// onFlowStart failed - fail the flow
 				errMsg := fmt.Sprintf("onFlowStart failed: %v", result.Error)
 				flowStatus = report.StatusFailed
+				// The hook's steps go into the report, with the one that
+				// failed, and the flow's own commands did not run.
+				fr.recordHook(report.HookOnFlowStart)
+				fr.flowWriter.SkipRemainingCommands(0)
 				// onFlowComplete still runs, as in Maestro, and the flow
 				// keeps this error whatever the hook does.
 				flowCompleteRan = true
@@ -272,6 +279,8 @@ func (fr *FlowRunner) Run() FlowResult {
 			}
 		}
 	}
+
+	fr.recordHook(report.HookOnFlowStart)
 
 	// Pause between top-level steps (--step-delay / flow stepDelay, flow wins).
 	stepDelay := fr.config.StepDelay
@@ -409,7 +418,7 @@ func (fr *FlowRunner) runTopLevelStep(idx int, step flow.Step) (report.Status, s
 
 	// Notify step complete
 	if fr.config.OnStepComplete != nil {
-		fr.config.OnStepComplete(idx, desc, stepStatus == report.StatusPassed, stepDuration, stepError)
+		fr.config.OnStepComplete(idx, desc, stepStatus != report.StatusFailed, stepDuration, stepError)
 	}
 
 	// Track step counts (compound steps like runFlow/repeat/retry don't count themselves,
@@ -437,6 +446,17 @@ func (fr *FlowRunner) runTopLevelStep(idx int, step flow.Step) (report.Status, s
 // executeCommands (Orchestra.kt:237-256), which stops at the first failing
 // step that is not optional, and so does this.
 func (fr *FlowRunner) runFlowCompleteHooks() string {
+	if len(fr.flow.Config.OnFlowComplete) == 0 {
+		return ""
+	}
+	// The hook's steps are its own: a step that panicked may have left the
+	// steps of its runFlow here, and they stay that step's.
+	stepSubs := fr.subCommands
+	fr.subCommands = nil
+	defer func() {
+		fr.recordHook(report.HookOnFlowComplete)
+		fr.subCommands = stepSubs
+	}()
 	for _, step := range fr.flow.Config.OnFlowComplete {
 		result := fr.executeNestedStep(step)
 		if !result.Success && !optionalFailure(step, result) {
@@ -448,6 +468,15 @@ func (fr *FlowRunner) runFlowCompleteHooks() string {
 	return ""
 }
 
+// recordHook puts the steps a hook has just run into the flow's report and
+// clears them, so they are not taken for the next step's.
+func (fr *FlowRunner) recordHook(hook string) {
+	if len(fr.subCommands) > 0 && fr.flowWriter != nil {
+		fr.flowWriter.SetHookCommands(hook, fr.subCommands)
+	}
+	fr.subCommands = nil
+}
+
 // expressionError is a ${...} that threw. Unlike a command's own failure, it
 // fails the flow even when the step is optional: Maestro turns only a
 // MaestroException into a warning, not a JsEvaluationException.
@@ -456,9 +485,15 @@ type expressionError struct{ error }
 func (e expressionError) Unwrap() error { return e.error }
 
 // expressionFailed is the result of a step whose ${...} threw: the step fails
-// with the JavaScript error and does not run, as in Maestro.
+// with the JavaScript error and does not run, as in Maestro. A timeout whose
+// ${...} is not a number fails it the same way, but an optional step's
+// failure lets the flow go on, as Maestro's InvalidCommand does (a warning
+// there): see numberError.
 func expressionFailed(err error) *core.CommandResult {
-	err = expressionError{err}
+	var number numberError
+	if !errors.As(err, &number) || !number.optionalForgives {
+		err = expressionError{err}
+	}
 	return &core.CommandResult{Success: false, Error: err, Message: err.Error()}
 }
 
@@ -697,6 +732,10 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 	if err := fr.script.ExpandStep(step); err != nil {
 		result = expressionFailed(err)
 	} else {
+		switch step.(type) {
+		case *flow.RepeatStep, *flow.RetryStep, *flow.RunFlowStep:
+			fr.live = &liveSteps{cmd: idx}
+		}
 		result = fr.runStep(idx, step, &artifacts)
 		// A step that failed to find its element runs once more when a system
 		// alert covering the app was dismissed, and its error names one that was
@@ -705,6 +744,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 		result, alertNote, _ = fr.afterFailedLookup(step, desc, idx, result, func() *core.CommandResult {
 			return fr.runStep(idx, step, &artifacts)
 		})
+		fr.live = nil
 	}
 	result = fr.maskTypedResult(step, result)
 
@@ -715,7 +755,12 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 	var errorInfo *report.Error
 	var errorMsg string
 
-	if result.Success {
+	if result.Success && fr.conditionSkipped {
+		// Its when: was false. Maestro reports the step skipped, not passed
+		// (CommandSkipped in Orchestra.kt's runFlowCommand and runScriptCommand).
+		status = report.StatusSkipped
+		logger.Debug("Step %d skipped (when condition not met): %s", idx, fr.maskTypedName(step, step.Describe()))
+	} else if result.Success {
 		status = report.StatusPassed
 		logger.Debug("Step %d completed successfully (%dms): %s", idx, stepDuration, fr.maskTypedName(step, step.Describe()))
 	} else {
@@ -769,6 +814,7 @@ func (fr *FlowRunner) executeStep(idx int, step flow.Step) (report.Status, strin
 	}
 
 	fr.flowWriter.CommandLogs(idx, fr.script.TakeConsoleLogs())
+	fr.flowWriter.CommandMessage(idx, outcomeMessage(step, result))
 
 	// Update report - use CommandEndWithSubs for compound steps
 	switch step.(type) {
@@ -1146,7 +1192,11 @@ func (fr *FlowRunner) collectStepsForPrepare() []flow.Step {
 		}
 		seen[path] = true
 		if sub, err := flow.ParseFile(path); err == nil {
+			// A file run by runFlow or retry runs its own hooks around its
+			// steps (executeSubFlow), so a launchApp in them is scanned too.
+			expand(sub.Config.OnFlowStart, filepath.Dir(path), depth+1)
 			expand(sub.Steps, filepath.Dir(path), depth+1)
+			expand(sub.Config.OnFlowComplete, filepath.Dir(path), depth+1)
 		}
 	}
 	expand = func(steps []flow.Step, dir string, depth int) {
@@ -1176,13 +1226,57 @@ func (fr *FlowRunner) collectStepsForPrepare() []flow.Step {
 	return out
 }
 
+// outcomeMessage is the message of a passed step whose outcome passing alone
+// does not tell: an airplane mode step that found the switch already in the
+// wanted state, or was skipped on a simulator (#252). It goes in the report
+// and the console output; "" for any other step.
+func outcomeMessage(step flow.Step, result *core.CommandResult) string {
+	if result == nil || !result.Success || result.Message == "" {
+		return ""
+	}
+	switch step.(type) {
+	case *flow.SetAirplaneModeStep, *flow.ToggleAirplaneModeStep:
+		logger.Info("%s: %s", step.Type(), result.Message)
+		return result.Message
+	}
+	return ""
+}
+
+// maxWhileIterations caps a while loop that has neither times nor timeout.
+// Maestro has no cap (Int.MAX_VALUE); ours stops a loop whose condition
+// never changes, and says so.
+const maxWhileIterations = 1000
+
 // executeRepeat handles repeat step execution.
+//
+// timeout (ms) ends the loop once that much time has passed since it
+// started: no new iteration starts after it, the one running finishes, and
+// the repeat passes. It works with times and with while; with while and no
+// times it replaces the maxWhileIterations cap.
 func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
 	hasWhile := step.While.Visible != nil || step.While.NotVisible != nil || step.While.Script != ""
 
+	timeoutMs, err := fr.script.ParseIntStrict(step.Timeout, 0)
+	if err != nil || timeoutMs < 0 {
+		if err == nil {
+			err = fmt.Errorf("must not be negative, got %d", timeoutMs)
+		}
+		return &core.CommandResult{
+			Success: false,
+			Error:   err,
+			Message: fmt.Sprintf("repeat: invalid 'timeout' value: %v", err),
+		}
+	}
+
 	defaultTimes := 1
+	capped := false
 	if hasWhile && step.Times == "" {
-		defaultTimes = 1000 // Max iterations for while loops without explicit times
+		if timeoutMs > 0 {
+			defaultTimes = math.MaxInt
+		} else {
+			defaultTimes = maxWhileIterations
+			capped = true
+		}
 	}
 	times, err := fr.script.ParseIntStrict(step.Times, defaultTimes)
 	if err != nil {
@@ -1196,13 +1290,23 @@ func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
 		times = 1
 	}
 
-	for i := 0; i < times; i++ {
+	start := time.Now()
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	ran := 0
+	for ; ran < times; ran++ {
 		// Check context
 		if fr.ctx.Err() != nil {
 			return &core.CommandResult{
 				Success: false,
 				Error:   fr.ctx.Err(),
 				Message: "Repeat cancelled",
+			}
+		}
+
+		if timeout > 0 && ran > 0 && time.Since(start) >= timeout {
+			return &core.CommandResult{
+				Success: true,
+				Message: fmt.Sprintf("Repeat stopped at its %dms timeout (%d iterations)", timeoutMs, ran),
 			}
 		}
 
@@ -1235,13 +1339,26 @@ func (fr *FlowRunner) executeRepeat(step *flow.RepeatStep) *core.CommandResult {
 		// Brief settle delay for while loops — gives the UI/accessibility tree
 		// time to update after actions before re-checking the condition
 		if hasWhile {
-			time.Sleep(300 * time.Millisecond)
+			settled := false
+			if f, ok := core.Unwrap(fr.driver).(interface{ ApksimSettle() bool }); ok && f.ApksimSettle() {
+				settled = true
+			}
+			if !settled {
+				time.Sleep(300 * time.Millisecond)
+			}
 		}
 	}
 
+	if capped && ran == times {
+		logger.Warn("repeat: while condition still true after %d iterations; stopped (set times: or timeout: to change this)", maxWhileIterations)
+		return &core.CommandResult{
+			Success: true,
+			Message: fmt.Sprintf("Repeat stopped after %d iterations with its while condition still true", ran),
+		}
+	}
 	return &core.CommandResult{
 		Success: true,
-		Message: fmt.Sprintf("Repeat completed (%d iterations)", times),
+		Message: fmt.Sprintf("Repeat completed (%d iterations)", ran),
 	}
 }
 
@@ -1311,6 +1428,7 @@ func (fr *FlowRunner) executeRetry(step *flow.RetryStep) *core.CommandResult {
 				Message: fmt.Sprintf("Failed to parse flow file: %s", filePath),
 			}
 		}
+		warnNestedSuite(subFlow)
 		return fr.executeSubFlowWithRetry(*subFlow, attempts)
 	}
 
@@ -1468,6 +1586,7 @@ func (fr *FlowRunner) executeRunFlow(step *flow.RunFlowStep) *core.CommandResult
 		}
 	}
 
+	warnNestedSuite(subFlow)
 	result := fr.executeSubFlow(*subFlow)
 	if !result.Success {
 		return fr.wrapRunFlowTimeout(result, step, "", timeoutLimit)
@@ -1557,6 +1676,7 @@ func (fr *FlowRunner) executeRunFlowElse(step *flow.RunFlowStep) *core.CommandRe
 		}
 	}
 
+	warnNestedSuite(subFlow)
 	result := fr.executeSubFlow(*subFlow)
 	if !result.Success {
 		return fr.wrapRunFlowTimeout(result, step, "", timeoutLimit)
@@ -1793,6 +1913,17 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	// inside a runFlow showed the password itself.
 	describe, desc := fr.stepNames(step)
 
+	// The step as it starts, in the report while it runs (liveSubs).
+	running := report.Command{
+		ID:        fmt.Sprintf("sub-%d", len(fr.subCommands)),
+		Index:     len(fr.subCommands),
+		Type:      string(step.Type()),
+		Label:     step.Label(),
+		YAML:      describe,
+		Status:    report.StatusRunning,
+		StartTime: &start,
+	}
+
 	// For nested compound steps, we need to track their sub-commands separately
 	var nestedSubCommands, parentSubCommands []report.Command
 	isCompoundStep := false
@@ -1803,6 +1934,8 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		parentSubCommands = fr.subCommands
 		fr.subCommands = nil
 	}
+	fr.live.begin(isCompoundStep, parentSubCommands, running)
+	fr.liveSubs()
 
 	alertNote := ""
 	var dismissal *report.SystemAlert
@@ -1829,11 +1962,17 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		result = fr.enrichTimeoutError(result)
 	}
 
+	// Its when: was false: skipped, as at the top level.
+	skipped := result.Success && fr.conditionSkipped
+
 	// Track nested step counts (compound steps like runFlow/repeat/retry don't count themselves)
 	if !isCompoundStep {
-		if result.Success {
+		switch {
+		case skipped:
+			fr.stepsSkipped++
+		case result.Success:
 			fr.stepsPassed++
-		} else {
+		default:
 			fr.stepsFailed++
 		}
 	}
@@ -1858,10 +1997,13 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		nestedSubCommands = fr.subCommands
 		fr.subCommands = parentSubCommands
 	}
+	fr.live.end(isCompoundStep)
 
 	// Add to parent's sub-commands for report
 	status := report.StatusPassed
-	if !result.Success {
+	if skipped {
+		status = report.StatusSkipped
+	} else if !result.Success {
 		status = report.StatusFailed
 	}
 
@@ -1897,6 +2039,7 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 		cmd.SubCommands = nestedSubCommands
 	}
 	cmd.Logs = fr.script.TakeConsoleLogs()
+	cmd.Message = outcomeMessage(step, result)
 
 	// A failed nested step (inside runFlow / repeat / retry) now gets its own
 	// screenshot + hierarchy, the same post-mortem a failed top-level step has.
@@ -1916,8 +2059,95 @@ func (fr *FlowRunner) executeNestedStep(step flow.Step) *core.CommandResult {
 	}
 
 	fr.subCommands = append(fr.subCommands, cmd)
+	fr.liveSubs()
 
 	return result
+}
+
+// liveSteps is a top-level runFlow, repeat or retry while it runs: the
+// compound steps running inside it, outermost first, each with the list it
+// goes into once it ends, and the step running in the innermost one.
+type liveSteps struct {
+	cmd    int
+	frames []liveFrame
+	step   *report.Command
+}
+
+type liveFrame struct {
+	parent []report.Command
+	cmd    report.Command
+}
+
+// begin records a nested step that starts: a compound one with the list it
+// goes into (its parent's), another as the step running.
+func (l *liveSteps) begin(compound bool, parent []report.Command, c report.Command) {
+	if l == nil {
+		return
+	}
+	if compound {
+		l.frames = append(l.frames, liveFrame{parent: parent[:len(parent):len(parent)], cmd: c})
+	} else {
+		l.step = &c
+	}
+}
+
+// end forgets the nested step begin recorded last, which ended.
+func (l *liveSteps) end(compound bool) {
+	if l == nil {
+		return
+	}
+	if compound {
+		l.frames = l.frames[:len(l.frames)-1]
+	} else {
+		l.step = nil
+	}
+}
+
+// liveSubs writes the steps of the top-level compound step that runs now to
+// the report as far as they got: those that ended and those running, so a
+// runFlow's steps can be followed while it runs and not only once it ended.
+//
+// The writer writes at most every so often (CommandSubs), and builds the
+// list only then, maybe on its timer's goroutine, so what it is built from is
+// taken here as it is now, without copying the steps: a step that ended is
+// never changed, and the next ones are appended past the lengths taken here.
+func (fr *FlowRunner) liveSubs() {
+	l := fr.live
+	if l == nil || fr.flowWriter == nil {
+		return
+	}
+	done := fr.subCommands[:len(fr.subCommands):len(fr.subCommands)]
+	var step *report.Command
+	if l.step != nil {
+		s := *l.step
+		step = &s
+	}
+	frames := slices.Clone(l.frames)
+	fr.flowWriter.CommandSubs(l.cmd, func() []report.Command {
+		list := slices.Clone(done)
+		if step != nil {
+			list = append(list, *step)
+		}
+		for i := len(frames) - 1; i >= 0; i-- {
+			c := frames[i].cmd
+			c.SubCommands = list
+			list = append(slices.Clone(frames[i].parent), c)
+		}
+		return list
+	})
+}
+
+// newFlowWriter makes a flow's writer; a variable so tests can see it.
+var newFlowWriter = report.NewFlowWriter
+
+// warnNestedSuite says in the log that a file a runFlow or retry runs is one
+// sub-flow, even when its header says suite: true: the key splits only a file
+// the run starts with. It is called once each time the runFlow or retry runs,
+// not once per retry attempt.
+func warnNestedSuite(subFlow *flow.Flow) {
+	if subFlow.Config.Suite {
+		logger.Warn("%s has suite: true, but a runFlow or retry runs it: running it as one sub-flow (suite: true splits only a top-level flow file)", subFlow.SourcePath)
+	}
 }
 
 // executeSubFlow executes a sub-flow without separate report tracking.
@@ -1936,9 +2166,37 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 		return expressionFailed(err)
 	}
 
-	// Execute steps
+	// The file's own onFlowStart runs before its steps and its onFlowComplete
+	// after them, as Maestro's runSubFlow runs the file of a runFlow or a
+	// retry (Orchestra.kt): a failing onFlowStart skips the steps, the steps
+	// failing still run onFlowComplete, and the sub-flow fails when a hook
+	// fails. The first failure is the sub-flow's, as for a flow's own hooks.
+	// Once the run is cancelled or a runFlow's timeout: has passed,
+	// runSubFlowSteps runs nothing more, onFlowComplete included; Maestro too
+	// skips it on a cancel. Maestro also skips the steps when onFlowStart
+	// changed nothing on screen (runSubFlow reads executeSubflowCommands'
+	// "screen changed" as success); here they run.
+	result := fr.runSubFlowSteps(subFlow, subFlow.Config.OnFlowStart, "onFlowStart failed: ")
+	if result == nil {
+		result = fr.runSubFlowSteps(subFlow, subFlow.Steps, "")
+	}
+	if done := fr.runSubFlowSteps(subFlow, subFlow.Config.OnFlowComplete, "onFlowComplete failed: "); result == nil {
+		result = done
+	}
+	if result != nil {
+		return result
+	}
+	return &core.CommandResult{
+		Success: true,
+		Message: fmt.Sprintf("Sub-flow '%s' completed", subFlow.Config.Name),
+	}
+}
+
+// runSubFlowSteps runs steps of subFlow as nested steps and returns the
+// result of the first that fails it (its message after prefix), or nil.
+func (fr *FlowRunner) runSubFlowSteps(subFlow flow.Flow, steps []flow.Step, prefix string) *core.CommandResult {
 	var lastStepDesc string
-	for _, step := range subFlow.Steps {
+	for _, step := range steps {
 		if fr.ctx.Err() != nil {
 			msg := "Sub-flow cancelled"
 			if lastStepDesc != "" {
@@ -1974,14 +2232,31 @@ func (fr *FlowRunner) executeSubFlow(subFlow flow.Flow) *core.CommandResult {
 
 		result := fr.executeNestedStep(step)
 		if !result.Success && !optionalFailure(step, result) {
+			if prefix != "" {
+				result = &core.CommandResult{Success: false, Error: result.Error, Message: prefix + result.Message}
+			}
 			return result
 		}
 	}
+	return nil
+}
 
-	return &core.CommandResult{
-		Success: true,
-		Message: fmt.Sprintf("Sub-flow '%s' completed", subFlow.Config.Name),
+// hookNamedError is a failed sub-flow's error, led by the hook that failed
+// ("onFlowComplete failed: ") when one did. runSubFlowSteps puts the hook's
+// name only in the result's Message, and a retry's final result keeps only
+// the last attempt's Error, so without this the name was lost.
+func hookNamedError(result *core.CommandResult) error {
+	for _, prefix := range []string{"onFlowStart failed: ", "onFlowComplete failed: "} {
+		if strings.HasPrefix(result.Message, prefix) {
+			if result.Error == nil {
+				return errors.New(result.Message)
+			}
+			if !strings.HasPrefix(result.Error.Error(), prefix) {
+				return fmt.Errorf("%s%w", prefix, result.Error)
+			}
+		}
 	}
+	return result.Error
 }
 
 // executeSubFlowWithRetry runs a sub-flow up to attempts times, until it passes.
@@ -2004,7 +2279,7 @@ func (fr *FlowRunner) executeSubFlowWithRetry(subFlow flow.Flow, attempts int) *
 				Message: fmt.Sprintf("Retry succeeded on attempt %d", attempt),
 			}
 		}
-		lastErr = result.Error
+		lastErr = hookNamedError(result)
 	}
 
 	return retryExhausted(lastErr, attempts)
@@ -2212,6 +2487,27 @@ func (fr *FlowRunner) stepNames(step flow.Step) (describe, title string) {
 		return describe, fr.maskTypedName(step, fr.script.DisplayText(label))
 	}
 	return describe, describe
+}
+
+// applyFlowConfigVariables applies the flow's env: block and its appId.
+// Flow env values take precedence over -e / --env-file values (they are set
+// after them, as in Maestro) and may use them: ${VAR || "default"}.
+// The appId is expanded after the env: block so `appId: ${X}` can use an X
+// the same flow defines. APP_ID then holds the appId, unless the flow's env:
+// sets APP_ID itself.
+func (fr *FlowRunner) applyFlowConfigVariables() {
+	for k, v := range fr.flow.Config.Env {
+		fr.script.SetVariable(k, fr.script.ExpandVariables(v))
+	}
+	if fr.flow.Config.AppID != "" {
+		fr.flow.Config.AppID = fr.script.ExpandVariables(fr.flow.Config.AppID)
+	}
+	if _, ok := fr.flow.Config.Env["APP_ID"]; ok {
+		return
+	}
+	if appID := fr.flow.Config.EffectiveAppID(); appID != "" {
+		fr.script.SetVariable("APP_ID", appID)
+	}
 }
 
 // effectiveFindTimeout picks the default element lookup timeout (ms) for a

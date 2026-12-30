@@ -170,7 +170,7 @@ func (a *Agent) waitDeviceReady(ctx context.Context, c *Client, logPath string, 
 			return nil
 		}
 		raw, _ := os.ReadFile(logPath)
-		if err := checkDeviceLog(string(raw)); err != nil {
+		if err := checkDeviceLog(string(raw), false); err != nil {
 			return withLog(err, logPath)
 		}
 		if size := int64(len(raw)); size != lastSize {
@@ -181,7 +181,7 @@ func (a *Agent) waitDeviceReady(ctx context.Context, c *Client, logPath string, 
 		select {
 		case err := <-exited:
 			raw, _ := os.ReadFile(logPath)
-			if cerr := checkDeviceLog(string(raw)); cerr != nil {
+			if cerr := checkDeviceLog(string(raw), true); cerr != nil {
 				return withLog(cerr, logPath)
 			}
 			return fmt.Errorf("xcodebuild exited (%v) before the agent answered:\n%s\n(log: %s)", err, lastLines(string(raw), 15), logPath)
@@ -210,7 +210,14 @@ func withLog(err error, logPath string) error {
 
 // checkDeviceLog reads xcodebuild's log for a failure; nil means keep
 // waiting. The ones only the user can fix on the phone are permanent.
-func checkDeviceLog(log string) error {
+//
+// exited reports whether xcodebuild has already exited. The lock messages are
+// only trusted then: Xcode 16 repeatedly logs "The device is passcode
+// protected" (DTDKRemoteDeviceConnection, notification_proxy) for iOS 17+
+// devices that are unlocked, while the test session starts normally. Treating
+// that line as fatal while xcodebuild is still running kills a healthy start.
+// A really locked device makes xcodebuild exit or stall, which is still caught.
+func checkDeviceLog(log string, exited bool) error {
 	l := strings.ToLower(log)
 	has := func(subs ...string) bool {
 		for _, s := range subs {
@@ -226,7 +233,7 @@ func checkDeviceLog(log string) error {
 			"Settings > General > VPN & Device Management, tap your Apple Development certificate, tap Trust, then run again")}
 	case has("developer mode disabled", "developer mode is disabled", "developer mode is not enabled", "enable developer mode"):
 		return &permanentStartError{errors.New("the iPhone has Developer Mode off: turn it on in Settings > Privacy & Security > Developer Mode (the phone restarts), then run again")}
-	case has("device is locked", "is passcode protected", "unlock the device", "unlock your device"):
+	case exited && has("device is locked", "is passcode protected", "unlock the device", "unlock your device"):
 		return &permanentStartError{errors.New("the iPhone is locked: unlock it and keep it unlocked while the agent starts")}
 	case has("a valid provisioning profile for this executable was not found", "no valid provisioning profile", "0xe8008015", "0xe800801c", "invalid code signature", "0xe8008001"):
 		return &permanentStartError{errors.New("the iPhone rejected the agent's signature or profile: delete " +
@@ -257,7 +264,7 @@ func writeDeviceXctestrun(dir string, port int, ids bundleIDs) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read the agent's xctestrun: %w", err)
 	}
-	out, err := renderDeviceXctestrun(raw, port, ids)
+	out, err := renderXctestrun(raw, port, ids)
 	if err != nil {
 		return "", err
 	}
@@ -268,10 +275,12 @@ func writeDeviceXctestrun(dir string, port int, ids bundleIDs) (string, error) {
 	return dst, nil
 }
 
-// renderDeviceXctestrun sets DL_AGENT_PORT in every test target's
-// environment (the way the WDA path sets USE_PORT) and, for custom bundle
-// ids, the runner's bundle id.
-func renderDeviceXctestrun(raw []byte, port int, ids bundleIDs) ([]byte, error) {
+// renderXctestrun sets DL_AGENT_PORT in every test target's environment (the
+// way the WDA path sets USE_PORT), the capture settings in
+// agentCaptureSettings and, for custom bundle ids, the runner's bundle id.
+// The device and the simulator copies are both made here, so a setting
+// cannot be given to one and missed on the other.
+func renderXctestrun(raw []byte, port int, ids bundleIDs) ([]byte, error) {
 	var doc map[string]interface{}
 	if _, err := plist.Unmarshal(raw, &doc); err != nil {
 		return nil, fmt.Errorf("bad xctestrun: %w", err)
@@ -291,6 +300,9 @@ func renderDeviceXctestrun(raw []byte, port int, ids bundleIDs) ([]byte, error) 
 			}
 			env["DL_AGENT_PORT"] = strconv.Itoa(port)
 			env[snapshotDepthVar] = agentSnapshotMaxDepth()
+		}
+		for key, value := range agentCaptureSettings {
+			target[key] = value
 		}
 		if ids.custom() {
 			target["TestHostBundleIdentifier"] = ids.runner

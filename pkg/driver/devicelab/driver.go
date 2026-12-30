@@ -114,9 +114,18 @@ type Driver struct {
 	// --typing-frequency or a flow's typingFrequency:.
 	typingDelayMs int
 
+	// apksim: whether the agent runs inside the app's process, and whether
+	// the app's own idle signal can be trusted (see apksim_inproc.go).
+	apksimKnown, apksimIn            bool
+	apksimFastKnown, apksimFastValue bool
+
 	// currentAppID is the app the flow last launched, remembered so a
 	// mid-flow death can be explained rather than surfacing as "not found".
 	currentAppID string
+
+	// pageWait stands in for the page's wait helpers in tests; nil asks the
+	// page over CDP.
+	pageWait func(helper string, sel flow.Selector, waitMs int) (bool, error)
 
 	// Parent context for element-finding operations (nil = context.Background())
 	ctx context.Context
@@ -143,6 +152,9 @@ type Driver struct {
 	// The element the last step tapped, while the next inputText may be
 	// meant for it (nil after any other step)
 	lastTapped *core.ElementInfo
+	// lastTappedSel is the selector of that tap, to read where the element
+	// is now when the keyboard has moved it.
+	lastTappedSel *flow.Selector
 
 	// Permissions each app declares, read once per run (nil: unreadable)
 	declaredPerms map[string]map[string]bool
@@ -422,10 +434,11 @@ func (d *Driver) SetWebViewForwarder(forwarder CDPForwarder) {
 	d.webView = newWebViewManager(forwarder)
 }
 
-// Close cleans up resources (WebView CDP connection, ADB forwards).
+// Close cleans up resources (WebView CDP connection, ADB forwards) and closes
+// the Chrome tabs the runner opened.
 func (d *Driver) Close() {
 	if d.webView != nil {
-		d.webView.disconnect()
+		d.webView.closeOpenedTabs()
 	}
 }
 
@@ -718,6 +731,14 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	default:
 		d.lastStepWasInput = false
 	}
+	d.lastTapped, d.lastTappedSel = nil, nil
+	if tap, ok := step.(*flow.TapOnStep); ok && result.Success && result.Element != nil && result.Element.Bounds.Width > 0 {
+		tapped := *result.Element
+		d.lastTapped = &tapped
+		if sel := tap.Selector; !sel.IsEmpty() {
+			d.lastTappedSel = &sel
+		}
+	}
 	if watchTap && result.Success {
 		d.waitForTapChange(beforeTap)
 	}
@@ -739,12 +760,6 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 			d.swipeUnsettled = false
 		}
 	}
-	d.lastTapped = nil
-	if _, ok := step.(*flow.TapOnStep); ok && result.Success && result.Element != nil && result.Element.Bounds.Width > 0 {
-		tapped := *result.Element
-		d.lastTapped = &tapped
-	}
-
 	result.Duration = time.Since(start)
 	return result
 }
@@ -980,6 +995,29 @@ func (d *Driver) scanCDPSocket() *core.CDPInfo {
 	return nil
 }
 
+// browserDevToolsSocket returns the browser's DevTools socket on the device
+// (chrome_devtools_remote), whether or not the browser is in the foreground,
+// or "" when there is none. With several, it is the last one listed, the one
+// scanCDPSocket connects to, so the first look is taken on that socket.
+func (d *Driver) browserDevToolsSocket() string {
+	output, err := d.device.Shell("cat /proc/net/unix")
+	if err != nil {
+		return ""
+	}
+	var browserSocket string
+	for _, line := range strings.Split(output, "\n") {
+		atIdx := strings.Index(line, "@")
+		if atIdx < 0 {
+			continue
+		}
+		socket := strings.TrimSpace(line[atIdx+1:])
+		if strings.HasPrefix(socket, "chrome_devtools_remote") || strings.HasPrefix(socket, "chromium_devtools_remote") {
+			browserSocket = socket
+		}
+	}
+	return browserSocket
+}
+
 // knownBrowserPackages is the set of Android packages that are browsers.
 // Matches the on-device Java agent's browser detection logic.
 var knownBrowserPackages = map[string]bool{
@@ -1054,6 +1092,116 @@ func (d *Driver) findFocused() (core.Element, error) {
 // so native strategies are skipped even while Rod is still connecting.
 func (d *Driver) isBrowserMode() bool {
 	return d.knownCDPType == "browser"
+}
+
+// browserPageClass is the class a browser's page reports in the
+// accessibility tree. Chrome and the Chromium browsers put the page under one
+// node of this class; their own UI (address bar, tabs, menus, the new tab
+// page) sits outside it.
+const browserPageClass = "android.webkit.WebView"
+
+// findBrowserUIOnce reads the screen once and returns the first element
+// matching sel that is on screen and outside the browser's page: the
+// browser's own UI, which CDP does not see (Chrome's address bar,
+// com.android.chrome:id/url_bar). The page is left to CDP, so a text on the
+// page is not looked up twice. Text and id selectors only.
+func (d *Driver) findBrowserUIOnce(sel flow.Selector) (*core.ElementInfo, error) {
+	if !checksBySnapshot(sel) {
+		return nil, fmt.Errorf("element '%s' not found via CDP: %w", sel.Describe(), errNotInBrowserUI)
+	}
+	xml, err := d.screenXML()
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the screen: %w", err)
+	}
+	elements, err := ParsePageSource(xml)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse the screen: %w", err)
+	}
+	for _, e := range FilterBySelector(elements, sel) {
+		if e.Bounds.Width <= 0 || e.Bounds.Height <= 0 || inBrowserPage(e) || holdsBrowserPage(e) {
+			continue
+		}
+		c := GetClickableElement(e)
+		if holdsBrowserPage(c) {
+			c = e
+		}
+		return &core.ElementInfo{
+			Text:    e.Text,
+			Bounds:  core.Bounds{X: c.Bounds.X, Y: c.Bounds.Y, Width: c.Bounds.Width, Height: c.Bounds.Height},
+			Enabled: e.Enabled,
+			Visible: true,
+		}, nil
+	}
+	return nil, fmt.Errorf("element '%s' not found via CDP or in the browser's own UI: %w", sel.Describe(), errNotInBrowserUI)
+}
+
+// errNotInBrowserUI is findBrowserUIOnce's "read the screen, no match",
+// apart from a screen it could not read.
+var errNotInBrowserUI = errors.New("not in the browser's UI")
+
+// inBrowserPage reports whether e is the browser's page node or inside it.
+func inBrowserPage(e *ParsedElement) bool {
+	for p := e; p != nil; p = p.Parent {
+		if p.ClassName == browserPageClass {
+			return true
+		}
+	}
+	return false
+}
+
+// holdsBrowserPage reports whether the page node is inside e: a container
+// such as the android:id/content frame around the page, which is not the
+// browser's own UI. Its centre lands on the page.
+func holdsBrowserPage(e *ParsedElement) bool {
+	for _, c := range e.Children {
+		if c.ClassName == browserPageClass || holdsBrowserPage(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// browserUIAfterMiss is how long the page must keep answering that it does
+// not hold a selector before the browser's own UI may answer for it. A page
+// that draws its content from script a moment after it loaded (most
+// single-page apps) says "not here" in that gap; until then a page "Home"
+// link or menu_button keeps first claim over Chrome's Home button or menu.
+const browserUIAfterMiss = time.Second
+
+// pageMissStreak is how long the page has said, without a break, that it
+// does not hold the selector one step is looking for.
+type pageMissStreak struct {
+	since time.Time
+}
+
+// held records one page answer (pageErr) and reports whether the page has now
+// said "not here" (errNotOnPage) for browserUIAfterMiss without a break. Any
+// other answer (a page that could not be asked) starts the streak over.
+func (s *pageMissStreak) held(pageErr error) bool {
+	if !errors.Is(pageErr, errNotOnPage) {
+		s.since = time.Time{}
+		return false
+	}
+	now := time.Now()
+	if s.since.IsZero() {
+		s.since = now
+	}
+	return now.Sub(s.since) >= browserUIAfterMiss
+}
+
+// browserUIOnPageMiss looks sel up in the browser's own UI only once the page
+// has answered for browserUIAfterMiss that it does not hold it (streak). A
+// page that could not be asked (still loading, a CDP error, no connection),
+// or one that said "not here" only just now, is waited on, not answered for
+// by a node on the screen.
+func (d *Driver) browserUIOnPageMiss(sel flow.Selector, pageErr error, streak *pageMissStreak) (*core.ElementInfo, error) {
+	if pageErr == nil {
+		pageErr = errors.New("no CDP connection")
+	}
+	if !streak.held(pageErr) {
+		return nil, fmt.Errorf("element '%s' not found via CDP: %w", sel.Describe(), pageErr)
+	}
+	return d.findBrowserUIOnce(sel)
 }
 
 // ============================================================================
@@ -1139,7 +1287,7 @@ func (d *Driver) findElementForTap(sel flow.Selector, optional bool, stepTimeout
 	}
 
 	// Index selectors need page source (native APIs return single match)
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElementWithOptions(sel, optional, stepTimeoutMs, false, false)
 	}
 
@@ -1177,6 +1325,7 @@ func (d *Driver) findElementDirectWithContext(ctx context.Context, sel flow.Sele
 	// holding the text (#188).
 
 	var lastErr error
+	var streak pageMissStreak
 	for {
 		select {
 		case <-ctx.Done():
@@ -1189,6 +1338,7 @@ func (d *Driver) findElementDirectWithContext(ctx context.Context, sel flow.Sele
 			d.ensureWebViewConnection()
 
 			// Try Rod/CDP first (one shot) — if WebView is connected
+			var pageErr error
 			if d.webView != nil && d.webView.isConnected() {
 				cdpStart := time.Now()
 				webElem, err := d.webView.findWebOnce(sel)
@@ -1198,11 +1348,18 @@ func (d *Driver) findElementDirectWithContext(ctx context.Context, sel flow.Sele
 					return nil, webElem.Info(), nil
 				}
 				logger.Debug("[CDP] findWebOnce miss: %s (%v)", sel.Describe(), cdpDur)
+				pageErr = err
 			}
 
-			// Browser mode: skip native strategies — all content is web
+			// Browser mode: the page is CDP's; only the browser's own UI is
+			// looked up natively, once the page has kept saying it does not
+			// hold sel.
 			if d.isBrowserMode() {
-				lastErr = fmt.Errorf("element '%s' not found via CDP", sel.Describe())
+				info, err := d.browserUIOnPageMiss(sel, pageErr, &streak)
+				if err == nil {
+					return nil, info, nil
+				}
+				lastErr = err
 				time.Sleep(100 * time.Millisecond)
 				continue
 			}
@@ -1290,7 +1447,7 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 		}
 
 		// Handle index selectors via page source (need all matches to pick Nth)
-		if sel.HasNonZeroIndex() {
+		if sel.HasIndex() {
 			return d.findElementByPageSourceWithContext(ctx, sel)
 		}
 
@@ -1314,6 +1471,7 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 
 	// Single polling loop with context deadline
 	var lastErr error
+	var streak pageMissStreak
 	for {
 		select {
 		case <-ctx.Done():
@@ -1333,6 +1491,7 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 			d.ensureWebViewConnection()
 
 			// Try Rod/CDP first (one shot, ~20ms) — if WebView is connected
+			var pageErr error
 			if d.webView != nil && d.webView.isConnected() {
 				cdpStart := time.Now()
 				webElem, err := d.webView.findWebOnce(sel)
@@ -1342,11 +1501,18 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector, 
 					return nil, webElem.Info(), nil
 				}
 				logger.Debug("[CDP] findWebOnce miss: %s (%v)", sel.Describe(), cdpDur)
+				pageErr = err
 			}
 
-			// Browser mode: skip native strategies — all content is web
+			// Browser mode: the page is CDP's; only the browser's own UI is
+			// looked up natively, once the page has kept saying it does not
+			// hold sel.
 			if d.isBrowserMode() {
-				lastErr = fmt.Errorf("element '%s' not found via CDP", sel.Describe())
+				info, err := d.browserUIOnPageMiss(sel, pageErr, &streak)
+				if err == nil {
+					return nil, info, nil
+				}
+				lastErr = err
 				time.Sleep(100 * time.Millisecond)
 				continue
 			}
@@ -1402,7 +1568,9 @@ func (d *Driver) findElementOnce(sel flow.Selector) (*uiautomator2.Element, *cor
 		logger.Debug("[CDP] findWebOnce miss in findElementOnce: %s — %v", sel.Describe(), err)
 	}
 
-	// Browser mode: skip all native strategies — all content is web
+	// Browser mode: skip all native strategies. One look cannot tell a page
+	// that draws sel a moment later from one that never holds it, so the
+	// browser's own UI is left to the finds that wait (browserUIAfterMiss).
 	if d.isBrowserMode() {
 		return nil, nil, fmt.Errorf("element '%s' not found via CDP", sel.Describe())
 	}
@@ -1418,7 +1586,7 @@ func (d *Driver) findElementOnce(sel flow.Selector) (*uiautomator2.Element, *cor
 	}
 
 	// Handle index selectors with single page source fetch
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElementByPageSourceOnce(sel)
 	}
 
@@ -1641,21 +1809,18 @@ func (d *Driver) resolveRelativeSelector(sel flow.Selector) (*core.ElementInfo, 
 	if anchorSelector != nil {
 		_, anchorFilterType := getRelativeFilter(*anchorSelector)
 		if anchorFilterType != filterNone {
-			_, anchorInfo, err := d.findElementRelativeWithElements(*anchorSelector, allElements)
-			if err == nil && anchorInfo != nil {
-				anchors = []*ParsedElement{{
-					Text:      anchorInfo.Text,
-					Bounds:    anchorInfo.Bounds,
-					Enabled:   anchorInfo.Enabled,
-					Displayed: anchorInfo.Visible,
-				}}
+			if anchor, err := d.relativeElement(*anchorSelector, allElements); err == nil {
+				anchors = []*ParsedElement{anchor}
 			}
 		} else {
-			picked, err := core.PickAnchor(FilterBySelector(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
+			picked, err := core.PickAnchor(anchorMatches(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
 			if err != nil {
 				return nil, err
 			}
 			anchors = picked
+			if filterType == filterChildOf && strings.TrimSpace(anchorSelector.Index) == "" && !anchorSelector.HasElementCriteria() && len(anchorSelector.ContainsDescendants) > 0 {
+				anchors = core.NearestAnchorsFirst(anchors, elementParent)
+			}
 		}
 	}
 
@@ -1691,15 +1856,20 @@ func (d *Driver) resolveRelativeSelector(sel flow.Selector) (*core.ElementInfo, 
 	clickableElem := GetClickableElement(selected)
 
 	return &core.ElementInfo{
-		Text:    selected.Text,
-		Bounds:  clickableElem.Bounds,
-		Enabled: selected.Enabled,
-		Visible: selected.Displayed,
+		Text:               selected.Text,
+		AccessibilityLabel: selected.ContentDesc,
+		Bounds:             clickableElem.Bounds,
+		Enabled:            selected.Enabled,
+		Visible:            selected.Displayed,
 	}, nil
 }
 
-// findElementRelativeWithElements resolves a relative selector using pre-parsed elements.
-func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements []*ParsedElement) (*uiautomator2.Element, *core.ElementInfo, error) {
+// relativeElement resolves a relative selector using pre-parsed elements to the
+// element it matches. As an anchor of another relative selector it keeps its
+// place in the tree, so childOf and containsChild around it mean the same as
+// around an anchor matched directly; a copy holding only its bounds also
+// counted the element itself as containing itself.
+func (d *Driver) relativeElement(sel flow.Selector, allElements []*ParsedElement) (*ParsedElement, error) {
 	anchorSelector, filterType := getRelativeFilter(sel)
 
 	baseSel := flow.Selector{
@@ -1725,21 +1895,18 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 	if anchorSelector != nil {
 		_, anchorFilterType := getRelativeFilter(*anchorSelector)
 		if anchorFilterType != filterNone {
-			_, anchorInfo, err := d.findElementRelativeWithElements(*anchorSelector, allElements)
-			if err == nil && anchorInfo != nil {
-				anchors = []*ParsedElement{{
-					Text:      anchorInfo.Text,
-					Bounds:    anchorInfo.Bounds,
-					Enabled:   anchorInfo.Enabled,
-					Displayed: anchorInfo.Visible,
-				}}
+			if anchor, err := d.relativeElement(*anchorSelector, allElements); err == nil {
+				anchors = []*ParsedElement{anchor}
 			}
 		} else {
-			picked, err := core.PickAnchor(FilterBySelector(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
+			picked, err := core.PickAnchor(anchorMatches(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			anchors = picked
+			if filterType == filterChildOf && strings.TrimSpace(anchorSelector.Index) == "" && !anchorSelector.HasElementCriteria() && len(anchorSelector.ContainsDescendants) > 0 {
+				anchors = core.NearestAnchorsFirst(anchors, elementParent)
+			}
 		}
 	}
 
@@ -1754,7 +1921,7 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 		}
 		candidates = matchingCandidates
 	} else if anchorSelector != nil {
-		return nil, nil, fmt.Errorf("anchor element not found")
+		return nil, fmt.Errorf("anchor element not found")
 	}
 
 	if len(sel.ContainsDescendants) > 0 {
@@ -1762,23 +1929,32 @@ func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements 
 	}
 
 	if len(candidates) == 0 {
-		return nil, nil, fmt.Errorf("no elements match relative criteria")
+		return nil, fmt.Errorf("no elements match relative criteria")
 	}
 
 	candidates = SortCandidates(candidates, sel.Index)
 
 	if err := core.IndexError(len(candidates), sel.Index); err != nil {
+		return nil, err
+	}
+	return selectRelativeCandidate(candidates, sel.Index, filterType), nil
+}
+
+// findElementRelativeWithElements resolves a relative selector using pre-parsed elements.
+func (d *Driver) findElementRelativeWithElements(sel flow.Selector, allElements []*ParsedElement) (*uiautomator2.Element, *core.ElementInfo, error) {
+	selected, err := d.relativeElement(sel, allElements)
+	if err != nil {
 		return nil, nil, err
 	}
-	selected := selectRelativeCandidate(candidates, sel.Index, filterType)
 
 	clickableElem := GetClickableElement(selected)
 
 	info := &core.ElementInfo{
-		Text:    selected.Text,
-		Bounds:  clickableElem.Bounds,
-		Enabled: selected.Enabled,
-		Visible: selected.Displayed,
+		Text:               selected.Text,
+		AccessibilityLabel: selected.ContentDesc,
+		Bounds:             clickableElem.Bounds,
+		Enabled:            selected.Enabled,
+		Visible:            selected.Displayed,
 	}
 
 	return nil, info, nil
@@ -1815,7 +1991,8 @@ func (d *Driver) findElementByPageSourceOnce(sel flow.Selector) (*uiautomator2.E
 	clickableElem := GetClickableElement(selected)
 
 	info := &core.ElementInfo{
-		Text: selected.Text,
+		Text:               selected.Text,
+		AccessibilityLabel: selected.ContentDesc,
 		Bounds: core.Bounds{
 			X:      clickableElem.Bounds.X,
 			Y:      clickableElem.Bounds.Y,
@@ -1876,7 +2053,8 @@ func (d *Driver) findElementByPageSourceOnceInternal(sel flow.Selector) (*core.E
 	clickableElem := GetClickableElement(selected)
 
 	return &core.ElementInfo{
-		Text: selected.Text,
+		Text:               selected.Text,
+		AccessibilityLabel: selected.ContentDesc,
 		Bounds: core.Bounds{
 			X:      clickableElem.Bounds.X,
 			Y:      clickableElem.Bounds.Y,
@@ -2169,7 +2347,7 @@ const snapshotPollGap = 50 * time.Millisecond
 // from one whole-screen read matched on the host. Relative, index and CSS
 // selectors keep their own paths.
 func checksBySnapshot(sel flow.Selector) bool {
-	return !sel.HasRelativeSelector() && !sel.HasNonZeroIndex() && sel.CSS == "" &&
+	return !sel.HasRelativeSelector() && !sel.HasIndex() && sel.CSS == "" &&
 		(sel.Text != "" || sel.ID != "")
 }
 
@@ -2193,10 +2371,11 @@ func (d *Driver) findVisibleOnce(sel flow.Selector) (*core.ElementInfo, error) {
 		}
 		c := GetClickableElement(e)
 		return &core.ElementInfo{
-			Text:    e.Text,
-			Bounds:  core.Bounds{X: c.Bounds.X, Y: c.Bounds.Y, Width: c.Bounds.Width, Height: c.Bounds.Height},
-			Enabled: e.Enabled,
-			Visible: true,
+			Text:               e.Text,
+			AccessibilityLabel: e.ContentDesc,
+			Bounds:             core.Bounds{X: c.Bounds.X, Y: c.Bounds.Y, Width: c.Bounds.Width, Height: c.Bounds.Height},
+			Enabled:            e.Enabled,
+			Visible:            true,
 		}, nil
 	}
 	return nil, fmt.Errorf("element '%s' not found", sel.Describe())

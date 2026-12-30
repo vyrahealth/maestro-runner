@@ -823,7 +823,7 @@ func (d *Driver) handleScrollUntilVisible(s *flow.ScrollUntilVisibleStep) *core.
 	if maxScrolls <= 0 {
 		maxScrolls = math.MaxInt
 	}
-	timeout := 30 * time.Second
+	timeout := core.ScrollUntilVisibleDefaultTimeout
 	if s.TimeoutMs > 0 {
 		timeout = time.Duration(s.TimeoutMs) * time.Millisecond
 	}
@@ -844,7 +844,9 @@ func (d *Driver) handleScrollUntilVisible(s *flow.ScrollUntilVisibleStep) *core.
 			if node := d.scrollTargetIn(nodes, s.Element, s.VisibilityPercentage); node != nil {
 				return core.SuccessResult("element found after scrolling", toElementInfo(node))
 			}
-			if sig, ok := scrollSurfaceSignature(nodes); ok && progress.Observe(sig) {
+			// A step with its own timeout looks until it passes, as in
+			// Maestro: a list still filling reads as stuck too.
+			if sig, ok := scrollSurfaceSignature(nodes); ok && progress.Observe(sig) && !core.ScrollLooksUntilTimeout(s) {
 				return core.ErrorResult(
 					fmt.Errorf("element not found after %d scrolls", i),
 					fmt.Sprintf("scroll target not found: scrolling %s made no progress (end of content?)", direction),
@@ -859,6 +861,14 @@ func (d *Driver) handleScrollUntilVisible(s *flow.ScrollUntilVisibleStep) *core.
 		// after every swipe: a list still coasting reads as a different
 		// screen each time and its rows are not where they will stop.
 		d.settleScreen(settleCapMs(deadline))
+	}
+	// A step with its own timeout that ran out of it fails in Maestro's
+	// words; one without keeps its message, however its loop ended.
+	if core.ScrollLooksUntilTimeout(s) && !time.Now().Before(deadline) {
+		return core.ErrorResult(
+			fmt.Errorf("element not found after scrolling"),
+			core.ScrollTimeoutMessage(describeSelector(s.Element), direction, timeout),
+		)
 	}
 	return core.ErrorResult(
 		fmt.Errorf("element not found after scrolling"),
@@ -983,6 +993,9 @@ func (d *Driver) handleDoubleTap(s *flow.DoubleTapOnStep) *core.CommandResult {
 func (d *Driver) handleOpenLink(s *flow.OpenLinkStep) *core.CommandResult {
 	if s.Link == "" {
 		return core.ErrorResult(fmt.Errorf("no link specified"), "no link")
+	}
+	if err := core.CheckSimulatorURL(s.Link); err != nil {
+		return core.ErrorResult(err, fmt.Sprintf("openurl failed: %v", err))
 	}
 	if out, err := exec.Command("xcrun", "simctl", "openurl", d.udid, s.Link).CombinedOutput(); err != nil {
 		return core.ErrorResult(err, fmt.Sprintf("openurl failed: %s", strings.TrimSpace(string(out))))

@@ -182,6 +182,14 @@ func buildTestCase(entry *FlowEntry, detail *FlowDetail, index *Index) string {
 			))
 		}
 	}
+	// Flow tags as one property, as Maestro writes them: name="tags", the
+	// tags joined with ", " (JUnitTestSuiteReporter.kt).
+	if len(entry.Tags) > 0 {
+		b.WriteString(fmt.Sprintf(
+			`        <property name="tags" value="%s"/>`+"\n",
+			xmlEscape(strings.Join(entry.Tags, ", ")),
+		))
+	}
 	if entry.Attempts > 1 {
 		b.WriteString(fmt.Sprintf(`        <property name="attempts" value="%d"/>`+"\n", entry.Attempts))
 	}
@@ -265,7 +273,7 @@ func junitAttachments(entry *FlowEntry, detail *FlowDetail) []string {
 	}
 	var atts []string
 	if entry.Status == StatusFailed {
-		if cmd := findFailedCommand(detail.Commands); cmd != nil && cmd.Artifacts.ScreenshotAfter != "" {
+		if cmd := findFailedCommand(detail.CommandsWithHooks()); cmd != nil && cmd.Artifacts.ScreenshotAfter != "" {
 			atts = append(atts, cmd.Artifacts.ScreenshotAfter)
 		}
 	}
@@ -290,7 +298,7 @@ func resolveFailure(entry *FlowEntry, detail *FlowDetail) (failureType, body str
 		return "TestError", ""
 	}
 
-	cmd := findFailedCommand(detail.Commands)
+	cmd := findFailedCommand(detail.CommandsWithHooks())
 	if cmd == nil {
 		return "TestError", ""
 	}

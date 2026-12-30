@@ -139,8 +139,10 @@ func NewDriver(client *Client, info *core.PlatformInfo, udid string) *Driver {
 func (d *Driver) PrepareForFlow(steps []flow.Step) {
 	d.flowPromptButtons, d.flowAnswersAnyPrompt = promptButtonsNamed(steps)
 	d.flowAnswersAlerts = d.flowAnswersAnyPrompt || len(d.flowPromptButtons) > 0
+
 	// A crash loop is diagnosed for the flow it happened in. The next flow
-	// launches the app again and gets its own chance.
+	// launches the app again, so it gets its own count; if the app still dies,
+	// that flow stops after crashLoopThreshold errors of its own.
 	d.crashAbortReason = ""
 	d.appDeathCount = 0
 
@@ -286,7 +288,7 @@ func (d *Driver) WaitsAroundTaps() bool { return true }
 func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	start := time.Now()
 
-	// If we've already detected a crash-loop on this driver, every
+	// If we've already detected a crash-loop in this flow, every
 	// subsequent step short-circuits with the same actionable error.
 	// Avoids spamming the user with the same diagnosis on every step.
 	if d.crashAbortReason != "" {
@@ -489,24 +491,44 @@ func (d *Driver) settleScreen() string {
 
 // settleScreenWithin is settleScreen with its own cap.
 func (d *Driver) settleScreenWithin(limit time.Duration) string {
+	hash, _, _ := d.waitForStillScreen(limit)
+	return hash
+}
+
+// waitForStillScreen is the loop behind settleScreen: it also reports whether
+// the screen held still within the limit, and the error that ended the wait
+// when a screenshot could not be taken.
+func (d *Driver) waitForStillScreen(limit time.Duration) (hash string, still bool, err error) {
 	start := time.Now()
-	prev := ""
 	for {
 		shot, err := d.client.Screenshot()
 		if err != nil || len(shot) == 0 {
-			return prev
+			return hash, false, err
 		}
 		sum := sha256.Sum256(shot)
 		cur := hex.EncodeToString(sum[:])
-		if cur == prev {
-			return cur
+		if cur == hash {
+			return cur, true, nil
 		}
-		prev = cur
+		hash = cur
 		if time.Since(start) >= limit {
 			logger.Debug("[wda] screen still changing after %v — continuing", limit)
-			return cur
+			return cur, false, nil
 		}
 	}
+}
+
+// WaitForSettle is the settle a tap's waitToSettleTimeoutMs asks for: up to
+// timeoutMs for two screenshots in a row to be identical, as settleScreen.
+// Without it the executor compares hierarchies, two reads before the tap and
+// two after it, and a page source takes seconds on a real iPhone. quietMs is
+// not used: two identical screenshots are this driver's test for a still
+// screen, as they are Maestro's on iOS. screenMayMove stays as it is: the
+// screen can start to move after this wait (an answer from the network opens
+// a sheet), so the next action still settles.
+func (d *Driver) WaitForSettle(timeoutMs, _ int) (bool, error) {
+	_, still, err := d.waitForStillScreen(time.Duration(timeoutMs) * time.Millisecond)
+	return still, err
 }
 
 // resumeSettleLimit caps the wait after a backgrounded app is brought back.
@@ -575,8 +597,7 @@ func (d *Driver) trackCrashLoop(result *core.CommandResult) {
 
 // isAppDeathError matches result messages / error texts that indicate the
 // app under test is no longer running. Patterns drawn from real WDA failure
-// modes observed in #38 and similar repros. A reset or refused connection is
-// not one: that is WDA or the link to it, with the app possibly fine.
+// modes observed in #38 and similar repros.
 func isAppDeathError(result *core.CommandResult) bool {
 	if result == nil {
 		return false
@@ -598,6 +619,8 @@ func isAppDeathError(result *core.CommandResult) bool {
 		"could not start app",
 		"failed to launch",
 		"no such session",
+		"connection reset",
+		"connection refused",
 	}
 	for _, s := range signals {
 		if strings.Contains(combined, s) {
@@ -677,7 +700,7 @@ func (d *Driver) findElementWithContext(ctx context.Context, sel flow.Selector) 
 			return nil, fmt.Errorf("element '%s' not found: %w", sel.Describe(), err)
 		}
 		// Try WDA strategies first (skip for index selectors — WDA returns single match)
-		if !sel.HasNonZeroIndex() {
+		if !sel.HasIndex() {
 			if info, err := d.findElementByWDA(sel); err == nil {
 				return info, nil
 			}
@@ -716,7 +739,7 @@ func (d *Driver) findElementForTap(sel flow.Selector, optional bool, stepTimeout
 
 	// For index selectors, use standard findElement which routes to page source
 	// (WDA native API returns single match, can't pick Nth)
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElement(sel, optional, stepTimeoutMs)
 	}
 
@@ -939,7 +962,7 @@ func (d *Driver) findElementOnce(sel flow.Selector) (*core.ElementInfo, error) {
 	}
 
 	// Handle index selectors via page source (need all matches to pick Nth)
-	if sel.HasNonZeroIndex() {
+	if sel.HasIndex() {
 		return d.findElementByPageSourceOnce(sel)
 	}
 
@@ -1384,12 +1407,15 @@ func (d *Driver) resolveRelativeSelector(sel flow.Selector, allElements []*Parse
 	// Apply relative filters
 	anchorSelector, filterType := getRelativeFilter(sel)
 	if anchorSelector != nil {
-		anchors, err := core.PickAnchor(FilterBySelector(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
+		anchors, err := core.PickAnchor(anchorMatches(allElements, *anchorSelector), anchorSelector.Index, elementBounds)
 		if err != nil {
 			return nil, err
 		}
 		if len(anchors) == 0 {
 			return nil, notFound("anchor element not found")
+		}
+		if filterType == filterChildOf && strings.TrimSpace(anchorSelector.Index) == "" && !anchorSelector.HasElementCriteria() && len(anchorSelector.ContainsDescendants) > 0 {
+			anchors = core.NearestAnchorsFirst(anchors, elementParent)
 		}
 
 		var matchingCandidates []*ParsedElement

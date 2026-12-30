@@ -33,7 +33,7 @@ var GlobalFlags = []cli.Flag{
 	&cli.StringFlag{
 		Name:    "driver",
 		Aliases: []string{"d"},
-		Usage:   "Driver to use. Android: devicelab (default) or uiautomator2 or appium; iOS: devicelab (default) or wda or appium (devicelab-legacy: the previous devicelab runner, kept for comparison); web: cdp. Leave unset to take each platform's default.",
+		Usage:   "Driver to use. Android: devicelab (default) or uiautomator2 or appium, on apksim devicelab runs inside the app and uiautomator2 from outside (experimental); iOS: devicelab (default) or wda or appium (devicelab-legacy: the previous devicelab runner, kept for comparison); web: cdp. Leave unset to take each platform's default.",
 		// Empty means "not chosen" — each platform then picks its default
 		// (Android: devicelab, iOS: devicelab, web: cdp). Do not set a value here, or
 		// it would leak in as an explicit choice on every platform.
@@ -100,6 +100,11 @@ var GlobalFlags = []cli.Flag{
 		Name:    "wda-url",
 		Usage:   "URL of a WebDriverAgent that is already running for the --device, such as http://127.0.0.1:8100: drive it instead of building and starting one, and leave it running (iOS, --driver wda)",
 		EnvVars: []string{"MAESTRO_WDA_URL"},
+	},
+	&cli.GenericFlag{
+		Name:  "launch-env",
+		Usage: "Environment variable as NAME=value for every launch the runner makes (launchApp and the start of a session, not openLink); repeatable. A launchApp's own environment wins for the same name (iOS, --driver wda)",
+		Value: &envValues{},
 	},
 	&cli.BoolFlag{
 		Name:    "reuse-wda",
