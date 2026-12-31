@@ -436,16 +436,70 @@ func TestEveryCopyOfTheUnverifiedAppAlertIsDismissed(t *testing.T) {
 	}
 }
 
+// Past the limit the alert still covers the app, so it counts as left alone:
+// the executor then names it in the step's error instead of trying again.
 func TestCopiesOfTheUnverifiedAppAlertAreClosedUpToALimit(t *testing.T) {
 	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
 	noCopyPause(t)
-	f := newSpringBoardWDA(t, unverifiedText, "Cancel")
-	f.copies = 1000
-	if _, err := f.driver.DismissSystemAlert(); err != nil {
-		t.Fatalf("DismissSystemAlert: %v", err)
+	for _, c := range []struct {
+		copies    int
+		dismissed string
+	}{{maxAlertCopies - 1, "Cancel"}, {maxAlertCopies, ""}, {1000, ""}} {
+		f := newSpringBoardWDA(t, unverifiedText, "Cancel")
+		f.copies = c.copies
+		alert, err := f.driver.DismissSystemAlert()
+		if err != nil {
+			t.Fatalf("%d copies: DismissSystemAlert: %v", c.copies, err)
+		}
+		if alert == nil || alert.Title != unverifiedAppAlert || alert.Dismissed != c.dismissed {
+			t.Errorf("%d copies: alert = %+v, want Dismissed %q", c.copies, alert, c.dismissed)
+		}
+		if _, clicked := f.taps(); len(clicked) != maxAlertCopies {
+			t.Errorf("%d copies: %d taps, want %d", c.copies, len(clicked), maxAlertCopies)
+		}
 	}
-	if _, clicked := f.taps(); len(clicked) != maxAlertCopies {
-		t.Errorf("%d taps, want %d", len(clicked), maxAlertCopies)
+}
+
+func TestACopyThatIsSlowToComeUpIsDismissed(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
+	noCopyPause(t)
+	f := newSpringBoardWDA(t, unverifiedText, "Cancel")
+	// The third read of the text is the first one after the tap: it finds no
+	// alert, the fourth fails, and the copy is up by the fifth.
+	f.onCall = func(call string, n int) {
+		if call != "GET /alert/text" {
+			return
+		}
+		f.failText = n == 4
+		if n == 5 {
+			f.text, f.buttons = unverifiedText, []string{"Cancel"}
+		}
+	}
+	alert, err := f.driver.DismissSystemAlert()
+	if err != nil || alert == nil || alert.Dismissed != "Cancel" {
+		t.Fatalf("DismissSystemAlert = %+v, %v, want it dismissed with Cancel", alert, err)
+	}
+	if _, clicked := f.taps(); len(clicked) != 2 {
+		t.Errorf("%d taps, want 2: the alert and its copy", len(clicked))
+	}
+}
+
+func TestACopyWhoseTapFailsIsTriedAgain(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
+	noCopyPause(t)
+	f := newSpringBoardWDA(t, unverifiedText, "Cancel")
+	f.copies = 1
+	f.onCall = func(call string, n int) {
+		if strings.HasSuffix(call, "/click") {
+			f.clickFails = n == 2
+		}
+	}
+	alert, err := f.driver.DismissSystemAlert()
+	if err != nil || alert == nil || alert.Dismissed != "Cancel" {
+		t.Fatalf("DismissSystemAlert = %+v, %v, want it dismissed with Cancel", alert, err)
+	}
+	if _, clicked := f.taps(); len(clicked) != 2 {
+		t.Errorf("%d taps, want 2: the alert and its copy", len(clicked))
 	}
 }
 

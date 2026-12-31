@@ -157,39 +157,54 @@ func (d *Driver) DismissSystemAlert() (*core.SystemAlert, error) {
 		return alert, nil
 	}
 	dismissed, err := d.tapSystemAlertButton(alert, button)
-	if err == nil && dismissed != nil && dismissed.Dismissed != "" && isUnverifiedAppAlert(text, alert.Buttons) {
-		d.dismissAlertCopies(*alert, button)
+	if err == nil && dismissed != nil && dismissed.Dismissed != "" &&
+		isUnverifiedAppAlert(text, alert.Buttons) && d.dismissAlertCopies(*alert, button) {
+		dismissed.Dismissed = "" // a copy still covers the app
 	}
 	return dismissed, err
 }
 
-// How many copies of one alert are closed in one look, and the wait before
-// each: the next copy comes up as the one before it leaves.
+// How many copies of one alert are closed in one look, how many times each
+// next copy is looked for, and the wait before each of those reads: a copy
+// comes up as the one before it leaves.
 var (
 	maxAlertCopies = 10
+	alertCopyReads = 3
 	alertCopyPause = time.Second
 )
 
 // dismissAlertCopies closes the copies of alert that come up behind it, each
-// the same way and only while the text is still exactly the same. A failure
-// here is logged and left: the first copy was dismissed, and the next look
-// finds any that is left.
-func (d *Driver) dismissAlertCopies(alert core.SystemAlert, button string) {
-	for closed := 1; closed < maxAlertCopies; closed++ {
-		time.Sleep(alertCopyPause)
-		text, err := d.client.AlertText()
-		if err != nil || text != alert.Text {
-			return
+// the same way and only while the text is still exactly the same. A copy whose
+// tap failed is tried again, within the same limit. It reports whether a copy
+// is still up at the end.
+func (d *Driver) dismissAlertCopies(alert core.SystemAlert, button string) bool {
+	for tap := 2; tap <= maxAlertCopies; tap++ {
+		if !d.alertCopyIsUp(alert.Text) {
+			return false
 		}
 		again := alert
 		again.Dismissed = ""
 		next, err := d.tapSystemAlertButton(&again, button)
 		if err != nil || next == nil || next.Dismissed == "" {
-			logger.Debug("system alert %q: a copy behind it was not dismissed: %v", alert.Title, err)
-			return
+			logger.Debug("system alert %q: tap %d, for a copy behind it, dismissed nothing: %v", alert.Title, tap, err)
+			continue
 		}
-		logger.Info("system alert %q: dismissed copy %d", alert.Title, closed+1)
+		logger.Info("system alert %q: dismissed a copy behind it with tap %d", alert.Title, tap)
 	}
+	return d.alertCopyIsUp(alert.Text)
+}
+
+// alertCopyIsUp waits for a copy of an alert with that text. No alert, or a
+// read that failed, is looked at again, since the next copy can be slow to
+// come up. Another alert ends the wait: the next look decides on that one.
+func (d *Driver) alertCopyIsUp(text string) bool {
+	for i := 0; i < alertCopyReads; i++ {
+		time.Sleep(alertCopyPause)
+		if now, err := d.client.AlertText(); err == nil {
+			return now == text
+		}
+	}
+	return false
 }
 
 // tapSystemAlertButton dismisses alert with button, tapping that alert's
