@@ -31,6 +31,7 @@ type springBoardWDA struct {
 	failText   bool     // /alert/text fails, as when the accessibility connection drops
 	found      []string // what the button query finds; nil finds one button while an alert is up
 	clickFails bool     // the click fails as WDA does for an element that is gone
+	copies     int      // how many more of the same alert come up as each is closed
 	// onCall runs before each call is answered, with how many calls like it
 	// there have been, this one included.
 	onCall func(call string, n int)
@@ -134,7 +135,11 @@ func (f *springBoardWDA) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.clicked = append(f.clicked, id)
-		f.text, f.buttons = "", nil
+		if f.copies > 0 {
+			f.copies--
+		} else {
+			f.text, f.buttons = "", nil
+		}
 		jsonResponse(w, map[string]interface{}{"value": nil})
 	default:
 		f.t.Errorf("unexpected WDA call %s %s", r.Method, r.URL.Path)
@@ -399,6 +404,85 @@ func TestSystemAlertWithoutAClosingButtonIsNotTapped(t *testing.T) {
 	f.assertNoTap(t, 0)
 }
 
+// unverifiedText is the alert as iOS 27 shows it, with a made-up developer.
+const unverifiedText = "Unable to Verify App\nAn Internet connection is required to verify trust of the developer " +
+	"“Apple Development: Jane Doe (ABCDE12345)”. This app will not be available until verified."
+
+// noCopyPause makes the wait for a copy of an alert no wait at all.
+func noCopyPause(t *testing.T) {
+	t.Helper()
+	pause := alertCopyPause
+	alertCopyPause = 0
+	t.Cleanup(func() { alertCopyPause = pause })
+}
+
+func TestEveryCopyOfTheUnverifiedAppAlertIsDismissed(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
+	noCopyPause(t)
+	f := newSpringBoardWDA(t, unverifiedText, "Cancel")
+	f.copies = 2
+	alert, err := f.driver.DismissSystemAlert()
+	if err != nil {
+		t.Fatalf("DismissSystemAlert: %v", err)
+	}
+	if alert == nil || alert.Dismissed != "Cancel" || alert.Title != unverifiedAppAlert {
+		t.Fatalf("alert = %+v, want %s dismissed with Cancel", alert, unverifiedAppAlert)
+	}
+	if _, clicked := f.taps(); len(clicked) != 3 {
+		t.Errorf("%d taps, want 3: one for each copy", len(clicked))
+	}
+	if _, settings := f.seen(); !reflect.DeepEqual(settings[len(settings)-1], backToTheApp) {
+		t.Errorf("last settings = %v, want WDA back at the app", settings[len(settings)-1])
+	}
+}
+
+func TestCopiesOfTheUnverifiedAppAlertAreClosedUpToALimit(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
+	noCopyPause(t)
+	f := newSpringBoardWDA(t, unverifiedText, "Cancel")
+	f.copies = 1000
+	if _, err := f.driver.DismissSystemAlert(); err != nil {
+		t.Fatalf("DismissSystemAlert: %v", err)
+	}
+	if _, clicked := f.taps(); len(clicked) != maxAlertCopies {
+		t.Errorf("%d taps, want %d", len(clicked), maxAlertCopies)
+	}
+}
+
+// An alert that comes up behind it is another alert: the next look decides on it.
+func TestAnotherAlertBehindTheUnverifiedAppAlertIsNotTapped(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
+	noCopyPause(t)
+	f := newSpringBoardWDA(t, unverifiedText, "Cancel")
+	f.copies = 1
+	// The third read of the text is the first one after the tap.
+	f.onCall = func(call string, n int) {
+		if call == "GET /alert/text" && n == 3 {
+			f.text, f.buttons = "Trust This Computer?", []string{"Trust", "Cancel"}
+		}
+	}
+	if _, err := f.driver.DismissSystemAlert(); err != nil {
+		t.Fatalf("DismissSystemAlert: %v", err)
+	}
+	if _, clicked := f.taps(); len(clicked) != 1 {
+		t.Errorf("%d taps, want 1: the alert behind is a different one", len(clicked))
+	}
+}
+
+// Other alerts are closed once a look, as before.
+func TestACopyOfAnyOtherAlertIsLeftForTheNextLook(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_DISMISS_SYSTEM_ALERTS", "1")
+	noCopyPause(t)
+	f := newSpringBoardWDA(t, facetimeAlertText, "Go to App Store", "Cancel")
+	f.copies = 1
+	if _, err := f.driver.DismissSystemAlert(); err != nil {
+		t.Fatalf("DismissSystemAlert: %v", err)
+	}
+	if _, clicked := f.taps(); len(clicked) != 1 {
+		t.Errorf("%d taps, want 1", len(clicked))
+	}
+}
+
 // With WDA still reading the app, an alert it reported could be the app's own
 // dialog, here one whose Cancel the check would otherwise tap, so it reads none.
 func TestNoAlertIsReadWhileWDAReadsTheApp(t *testing.T) {
@@ -496,6 +580,11 @@ func TestSystemAlertButton(t *testing.T) {
 		{"a refusal in any case", "APPLE ID VERIFICATION", []string{"Cancel"}, ""},
 		{"no closing button", facetimeAlertText, []string{"Go to App Store", "Open"}, ""},
 		{"no buttons", "No SIM", nil, ""},
+		{"an app that could not be verified offline", unverifiedText, []string{"Cancel"}, "Cancel"},
+		{"that title with a button that decides", unverifiedText, []string{"Trust", "Cancel"}, ""},
+		{"that title with another only button", unverifiedText, []string{"Trust"}, ""},
+		{"that title in the message only", "Untrusted Developer\nUnable to Verify App. Trust this developer?", []string{"Cancel"}, ""},
+		{"a longer title", "Unable to Verify App Update\nInstall it again.", []string{"Cancel"}, ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
