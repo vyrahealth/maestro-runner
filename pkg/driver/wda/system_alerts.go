@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
 	"github.com/devicelab-dev/maestro-runner/pkg/logger"
@@ -48,11 +49,31 @@ var systemAlertRefusals = []string{
 	"pay", "purchase", "buy", "subscribe", "delete", "erase", "update", "install",
 }
 
+// unverifiedAppAlert is the title of the alert iOS shows when it cannot ask
+// Apple about a freshly installed development build, because the phone is
+// offline: "An Internet connection is required to verify trust of the
+// developer …. This app will not be available until verified." Every refused
+// launch adds one, and they stay up once the phone is online again and the app
+// runs, so one short outage used to fail every flow after it.
+const unverifiedAppAlert = "Unable to Verify App"
+
+// isUnverifiedAppAlert reports whether the alert is that one, with Cancel as
+// its only button. Its text has "trust", but it asks for no decision: Cancel
+// closes the notice and trusts nothing. With any other button beside Cancel it
+// is some other alert, and the refusals decide.
+func isUnverifiedAppAlert(text string, buttons []string) bool {
+	return alertTitle(text) == unverifiedAppAlert &&
+		len(buttons) == 1 && strings.EqualFold(strings.TrimSpace(buttons[0]), "Cancel")
+}
+
 // systemAlertButton is the button to dismiss a system alert with, given its
 // text and its buttons' labels, or "" and why it is left alone. The label is
 // returned as the alert has it, since WDA taps the button whose label is
 // exactly that.
 func systemAlertButton(text string, buttons []string) (string, string) {
+	if isUnverifiedAppAlert(text, buttons) {
+		return buttons[0], ""
+	}
 	lower := strings.ToLower(text)
 	for _, word := range systemAlertRefusals {
 		if strings.Contains(lower, word) {
@@ -135,7 +156,55 @@ func (d *Driver) DismissSystemAlert() (*core.SystemAlert, error) {
 		logger.Info("system alert %q (buttons %q) left alone: %s", alert.Title, alert.Buttons, why)
 		return alert, nil
 	}
-	return d.tapSystemAlertButton(alert, button)
+	dismissed, err := d.tapSystemAlertButton(alert, button)
+	if err == nil && dismissed != nil && dismissed.Dismissed != "" &&
+		isUnverifiedAppAlert(text, alert.Buttons) && d.dismissAlertCopies(*alert, button) {
+		dismissed.Dismissed = "" // a copy still covers the app
+	}
+	return dismissed, err
+}
+
+// How many copies of one alert are closed in one look, how many times each
+// next copy is looked for, and the wait before each of those reads: a copy
+// comes up as the one before it leaves.
+var (
+	maxAlertCopies = 10
+	alertCopyReads = 3
+	alertCopyPause = time.Second
+)
+
+// dismissAlertCopies closes the copies of alert that come up behind it, each
+// the same way and only while the text is still exactly the same. A copy whose
+// tap failed is tried again, within the same limit. It reports whether a copy
+// is still up at the end.
+func (d *Driver) dismissAlertCopies(alert core.SystemAlert, button string) bool {
+	for tap := 2; tap <= maxAlertCopies; tap++ {
+		if !d.alertCopyIsUp(alert.Text) {
+			return false
+		}
+		again := alert
+		again.Dismissed = ""
+		next, err := d.tapSystemAlertButton(&again, button)
+		if err != nil || next == nil || next.Dismissed == "" {
+			logger.Debug("system alert %q: tap %d, for a copy behind it, dismissed nothing: %v", alert.Title, tap, err)
+			continue
+		}
+		logger.Info("system alert %q: dismissed a copy behind it with tap %d", alert.Title, tap)
+	}
+	return d.alertCopyIsUp(alert.Text)
+}
+
+// alertCopyIsUp waits for a copy of an alert with that text. No alert, or a
+// read that failed, is looked at again, since the next copy can be slow to
+// come up. Another alert ends the wait: the next look decides on that one.
+func (d *Driver) alertCopyIsUp(text string) bool {
+	for i := 0; i < alertCopyReads; i++ {
+		time.Sleep(alertCopyPause)
+		if now, err := d.client.AlertText(); err == nil {
+			return now == text
+		}
+	}
+	return false
 }
 
 // tapSystemAlertButton dismisses alert with button, tapping that alert's
