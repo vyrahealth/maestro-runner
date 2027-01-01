@@ -316,7 +316,10 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	client.SetLaunchEnv(cfg.LaunchEnv)
 
 	// Cleanup function
-	cleanup := stopWDA
+	cleanup := func() {
+		stopWDA()
+		iosinstall.ReleaseStaged(udid)
+	}
 
 	var driver core.Driver = wdaDrv
 
