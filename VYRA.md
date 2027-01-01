@@ -18,8 +18,8 @@ plugged into.
   `<base>` names it the way `git describe --tags` does. `v1.1.27-vyra.1` sits on the `v1.1.27`
   release, `v1.1.27-57-gc985a19-vyra.1` to `vyra.12` on upstream `main` at `c985a19`, 57
   commits later and not yet released, `v1.1.29-vyra.1` to `vyra.3` on the `v1.1.29`
-  release, `v1.1.31-vyra.1` on the `v1.1.31` release, and `v1.1.32-vyra.1` and
-  `vyra.2` (the current build) on the `v1.1.32` release. Tags are never moved.
+  release, `v1.1.31-vyra.1` on the `v1.1.31` release, and `v1.1.32-vyra.1` to
+  `vyra.3` (the current build) on the `v1.1.32` release. Tags are never moved.
 - **`vyra`** (the default branch) holds the current build's tree. The Vyra Health org keeps
   every default branch linear and changed only through pull requests, so `vyra` is never
   rebased: it moves forward one pull request per build, whose one commit carries that build's
@@ -44,6 +44,7 @@ driver is its own DeviceLab agent, so a run that wants them passes `--driver wda
 | `feat(wda): opt-in app whose screen is read while it is in front` | `MAESTRO_WDA_DEFAULT_ACTIVE_APP=<bundle id>` | Sets WebDriverAgent's `defaultActiveApplication`: while that app is in the foreground, lookups read its screen instead of the app under test's. The StoreKit payment sheet on iOS 27 is `com.apple.ServicesPaymentAngel`, a process of its own. Maestro reads whichever app is in the foreground. |
 | `feat(wda): opt-in dismissal of a system alert that covers the app` | `MAESTRO_WDA_DISMISS_SYSTEM_ALERTS=1` | Looks once for an alert SpringBoard shows over the app, such as "FaceTime App Required", at the start of each flow and when a step fails to find its element, and at no other time. Lookups read only the app's view tree, so such an alert was invisible to the run and took every touch, in that flow and the flows after it. It is dismissed only with a button whose whole label is Cancel, Not Now, Close, Later, Dismiss, Remind Me Later or Ignore, and never when its text mentions trust, a password or passcode, an Apple ID or Apple Account, signing in, allowing, paying, buying, a purchase, subscribing, deleting, erasing, an update or an install, so permission prompts stay with the permission handling. One alert is let past that list: "Unable to Verify App", by its exact title and only when Cancel is its one button. iOS shows it when a freshly installed development build opens while the phone is offline, one copy per refused launch, and leaves every copy up once the phone is online again. Cancel closes the notice and trusts nothing; the copies behind it are closed in the same look, up to ten in all, and if one is still up after that the alert is reported as left alone. The failed step then runs once more. A flow dismisses at most three; each is a console warning and a `systemAlerts` entry in the flow's report and on the step's command, and an alert left alone is named in the step's error. WDA's alert monitor cannot do this, as it would tap Cancel on the app's own dialogs too: for the look WDA reads SpringBoard alone (`defaultActiveApplication`, `respectSystemAlerts`), no alert is read unless WDA reports SpringBoard as the app it reads, and the session goes back to the app under test afterwards, even when the look fails. The tap is a click on the alert's button, never WDA's `/alert/dismiss`, which taps whatever alert is up when it arrives: the alert is read again just before it and must keep its title, one class chain query must find exactly one such button on an alert of that title, and the click fails as a stale element if the alert has gone by then. |
 | `feat(wda): opt-in reading of a system alert over the app, as Maestro reads it` | `MAESTRO_WDA_RESPECT_SYSTEM_ALERTS=1` | WebDriverAgent reads one app at a time, and a permission prompt the app raises, such as "“App” Would Like to Send You Notifications", is SpringBoard's: a flow that answers the prompt itself waited for its text until it timed out, with the prompt on the screen. With the switch every session is created with WDA's `respectSystemAlerts` on, so while the app under test is in front and SpringBoard shows an alert, lookups read SpringBoard, and the app again once the alert has gone. A `MAESTRO_WDA_DEFAULT_ACTIVE_APP` in the foreground still comes first. While such an alert is up the app's own elements cannot be found, as the alert covers them, so the switch is for flows that answer the prompts themselves. The system-alert check (`MAESTRO_WDA_DISMISS_SYSTEM_ALERTS`) puts the setting back as the switch left it. |
+| `feat(iosinstall): opt-in staged installs, the next copy sent while the flow runs` | `MAESTRO_RUNNER_IOS_STAGED_INSTALL=1` | `clearState` on a real device installs the app again, and most of that time is go-ios sending it unpacked. With the switch an `.ipa` is sent as it is, still compressed, to the device's `PublicStaging` folder and installed from there by the installation proxy, and the next copy is sent in the background while the flow runs. It is the same full install: the app's data, permissions and app groups go as before. Anything that goes wrong with a staged copy is logged and the install is done the usual way; after two failures in a row the rest of the run is not staged. The run removes its last copy when it is done; a run that was killed leaves one, which the next staged run removes. For the `wda` driver: under the DeviceLab agent the app opened right after a staged install never started. |
 
 ### Maestro's behaviour, on by default
 
@@ -124,7 +125,7 @@ From a checkout of a `v*-vyra.*` tag (Go 1.25 or later), so the binary names its
 
 ```bash
 M=github.com/devicelab-dev/maestro-runner/pkg/cli
-V=1.1.32+vyra.2  # the tag without its leading v, with + before "vyra"
+V=1.1.32+vyra.3  # the tag without its leading v, with + before "vyra"
 go build -trimpath -o bin/maestro-runner \
   -ldflags "-s -w -X $M.Version=$V -X $M.Commit=$(git rev-parse --short HEAD) -X $M.BuildDate=$(date -u +%F)" .
 ```
@@ -147,7 +148,7 @@ A new upstream base, a new patch, or both, start from the current build's tag:
 ```bash
 git fetch upstream --tags && git fetch origin --tags
 gh repo sync vyrahealth/maestro-runner --branch main    # main catches up with upstream
-git switch -c series/v1.1.33 v1.1.32-vyra.2
+git switch -c series/v1.1.33 v1.1.32-vyra.3
 git rebase --onto v1.1.33 v1.1.32     # v1.1.32: the base the series sits on now
 # add or drop patches here, one commit each
 # test it as Testing, above, says: not a bare go test ./...
