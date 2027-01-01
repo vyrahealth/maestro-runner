@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	wdadriver "github.com/devicelab-dev/maestro-runner/pkg/driver/wda"
 	"github.com/devicelab-dev/maestro-runner/pkg/flow"
+	"github.com/devicelab-dev/maestro-runner/pkg/iosinstall"
 )
 
 // attachUDID is a made-up UDID; the CLI derives the device's WDA port from it.
@@ -214,6 +216,41 @@ func TestCreateIOSDriverAttachFailsWhenNoWDAAnswers(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "--wda-url") || !strings.Contains(err.Error(), url) {
 		t.Fatalf("the error does not say no WDA answered at %s: %v", url, err)
+	}
+}
+
+// The phone's staged copy goes when the run is done with the phone: at cleanup,
+// or at once when the driver cannot be made.
+func TestCreateIOSDriverReleasesTheStagedCopy(t *testing.T) {
+	fakeDeviceInfo(t)
+	stubInstallOnDevice(t, iosinstall.GoIOS, nil)
+	oAllow, oRelease, oAttach := allowStaging, releaseStaged, wdadriver.AttachTimeout
+	t.Cleanup(func() { allowStaging, releaseStaged, wdadriver.AttachTimeout = oAllow, oRelease, oAttach })
+	var calls []string
+	allowStaging = func(udid string) { calls = append(calls, "allow "+udid) }
+	releaseStaged = func(udid string) { calls = append(calls, "release "+udid) }
+	wdadriver.AttachTimeout = 200 * time.Millisecond
+	allow, release := "allow "+attachUDID, "release "+attachUDID
+
+	f := startFakeWDA(t, &fakeWDA{}, "127.0.0.1:0")
+	_, cleanup, err := CreateIOSDriver(&RunConfig{Devices: []string{attachUDID}, Driver: "wda", AppFile: "/a/App.ipa", AppID: "ai.example.app", WDAURL: f.url})
+	if err != nil {
+		t.Fatalf("CreateIOSDriver: %v", err)
+	}
+	if want := []string{allow}; !reflect.DeepEqual(calls, want) {
+		t.Errorf("with the run going: %v, want %v", calls, want)
+	}
+	cleanup()
+	if want := []string{allow, release}; !reflect.DeepEqual(calls, want) {
+		t.Errorf("after cleanup: %v, want %v", calls, want)
+	}
+
+	calls = nil
+	if _, _, err := CreateIOSDriver(&RunConfig{Devices: []string{attachUDID}, Driver: "wda", AppFile: "/a/App.ipa", AppID: "ai.example.app", WDAURL: "http://127.0.0.1:1"}); err == nil {
+		t.Fatal("CreateIOSDriver attached with no WDA answering")
+	}
+	if want := []string{allow, release}; !reflect.DeepEqual(calls, want) {
+		t.Errorf("after a failed setup: %v, want %v", calls, want)
 	}
 }
 

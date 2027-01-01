@@ -169,7 +169,16 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		logger.Info("Device %s is a physical device", udid)
 	}
 
-	// 1. Install app if specified
+	// 1. Install app if specified. An install can leave its next copy on the
+	// phone (iosinstall.AllowStaging), which goes when the run ends or the
+	// driver cannot be made.
+	allowStaging(udid)
+	created := false
+	defer func() {
+		if !created {
+			releaseStaged(udid)
+		}
+	}()
 	if cfg.AppFile != "" && !cfg.NoAppInstall {
 		printSetupStep(fmt.Sprintf("Installing app: %s", cfg.AppFile))
 		logger.Info("Installing iOS app: %s to device %s (simulator=%v)", cfg.AppFile, udid, isSimulator)
@@ -316,7 +325,10 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 	client.SetLaunchEnv(cfg.LaunchEnv)
 
 	// Cleanup function
-	cleanup := stopWDA
+	cleanup := func() {
+		stopWDA()
+		releaseStaged(udid)
+	}
 
 	var driver core.Driver = wdaDrv
 
@@ -333,6 +345,7 @@ func CreateIOSDriver(cfg *RunConfig) (core.Driver, func(), error) {
 		}
 	}
 
+	created = true
 	return driver, cleanup, nil
 }
 
@@ -568,9 +581,13 @@ func getIOSDeviceInfo(udid string) (*iosDeviceInfo, error) {
 	return getPhysicalDeviceInfo(udid)
 }
 
-// installOnDevice installs on a physical device; a variable so tests can
-// replace it.
-var installOnDevice = iosinstall.Install
+// installOnDevice installs on a physical device. Variables, so tests can
+// replace them.
+var (
+	installOnDevice = iosinstall.Install
+	allowStaging    = iosinstall.AllowStaging
+	releaseStaged   = iosinstall.ReleaseStaged
+)
 
 // installIOSApp installs an app on an iOS device (simulator or physical).
 //

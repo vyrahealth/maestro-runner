@@ -55,9 +55,10 @@ var (
 	runDevicectl       = func(ctx context.Context, args ...string) ([]byte, error) {
 		return exec.CommandContext(ctx, "xcrun", append([]string{"devicectl"}, args...)...).CombinedOutput()
 	}
-	goiosInstall   = installWithGoIOS
-	goiosUninstall = uninstallWithGoIOS
-	timeout        = Timeout
+	goiosInstall      = stagedOrZipconduit
+	zipconduitInstall = installWithGoIOS
+	goiosUninstall    = uninstallWithGoIOS
+	timeout           = Timeout
 )
 
 // Install installs the app at appPath on the device and returns the path it
