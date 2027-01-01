@@ -478,6 +478,7 @@ func movesScreen(step flow.Step) bool {
 
 // screenSettleLimit caps a settle, as Maestro's iOS driver caps its own at 3s:
 // a screen that never stops changing (a video, a spinner) costs this, no more.
+// MAESTRO_WDA_SETTLE_LIMIT_MS sets another cap (settleLimit).
 var screenSettleLimit = 3 * time.Second
 
 // settleScreen waits until two screenshots taken back to back are identical,
@@ -486,7 +487,7 @@ var screenSettleLimit = 3 * time.Second
 // returns the last screenshot's hash (empty when none could be taken), which
 // callers can compare to tell whether the screen moved at all.
 func (d *Driver) settleScreen() string {
-	return d.settleScreenWithin(screenSettleLimit)
+	return d.settleScreenWithin(settleLimit())
 }
 
 // settleScreenWithin is settleScreen with its own cap.
@@ -510,8 +511,11 @@ func (d *Driver) waitForStillScreen(limit time.Duration) (hash string, still boo
 		if cur == hash {
 			return cur, true, nil
 		}
+		// The first screenshot has nothing to be compared with, so a limit
+		// shorter than one screenshot takes still gets a second.
+		compared := hash != ""
 		hash = cur
-		if time.Since(start) >= limit {
+		if compared && time.Since(start) >= limit {
 			logger.Debug("[wda] screen still changing after %v — continuing", limit)
 			return cur, false, nil
 		}

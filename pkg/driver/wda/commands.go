@@ -1205,9 +1205,9 @@ func (d *Driver) scrollUntilVisible(step *flow.ScrollUntilVisibleStep) *core.Com
 			}
 		}
 
-		// Scroll, then wait for the content to come to rest, as Maestro does
-		// after every swipe: the find above must not look at a list that is
-		// still coasting. The settled screenshot's hash doubles as the
+		// Scroll, then wait for the content to come to rest (at most
+		// settleLimit), as Maestro does after every swipe: the find above must
+		// not look at a list that is still coasting. The settled screenshot's hash doubles as the
 		// progress check — the same picture after a swipe means the content
 		// stopped moving — so no page source is fetched just to compare.
 		// With timed swipes the scroll is Maestro's (Orchestra.kt:825-829):

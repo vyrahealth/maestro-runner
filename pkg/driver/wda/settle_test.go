@@ -293,3 +293,63 @@ func TestRecentScrollOutlivesAnOptionalTapThatFoundNothing(t *testing.T) {
 		t.Error("a tap that happened uses it up")
 	}
 }
+
+// MAESTRO_WDA_SETTLE_LIMIT_MS replaces the 3 s limit; anything that is not a
+// whole number above 0 leaves it.
+func TestSettleLimit(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 3 * time.Second},
+		{"1000", time.Second},
+		{"4500", 4500 * time.Millisecond},
+		{"0", 3 * time.Second},
+		{"-1", 3 * time.Second},
+		{"1s", 3 * time.Second},
+	} {
+		t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", tc.env)
+		if got := settleLimit(); got != tc.want {
+			t.Errorf("limit for %q = %v, want %v", tc.env, got, tc.want)
+		}
+	}
+}
+
+// A limit shorter than one screenshot still compares two: a still screen is
+// reported as still, and the settle does not turn itself off.
+func TestSettleComparesTwoScreenshotsWhateverTheLimit(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		jsonResponse(w, map[string]interface{}{"value": base64.StdEncoding.EncodeToString([]byte("still"))})
+	}))
+	t.Cleanup(server.Close)
+	if !createTestDriver(server).screenHeldStill() {
+		t.Error("a still screen was not seen as still")
+	}
+}
+
+// The limit holds for the settle before an action and for the ones
+// MAESTRO_WDA_SETTLE adds: neither waits out the 3 s on a screen that never
+// stops changing.
+func TestSettleLimitOnAScreenThatNeverStops(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
+	for _, settle := range []string{"", "1"} {
+		t.Setenv("MAESTRO_WDA_SETTLE", settle)
+		f := &screenWDA{moving: true}
+		d := createTestDriver(f.start(t))
+		start := time.Now()
+		for range 2 { // the second tap settles first, as the first moved the screen
+			if res := d.Execute(tapByID); !res.Success {
+				t.Fatalf("MAESTRO_WDA_SETTLE=%q: tap failed: %s", settle, res.Message)
+			}
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("MAESTRO_WDA_SETTLE=%q: two taps took %v with a 50 ms limit", settle, took)
+		}
+		if got := f.steps(); !strings.Contains(got, "screenshot,screenshot") {
+			t.Errorf("MAESTRO_WDA_SETTLE=%q: no settle in %s", settle, got)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package wda
 
 import (
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/devicelab-dev/maestro-runner/pkg/core"
@@ -23,10 +24,23 @@ func settleOn() bool {
 	return os.Getenv("MAESTRO_WDA_SETTLE") != ""
 }
 
+// settleLimit is how long a settle waits for a still screen:
+// MAESTRO_WDA_SETTLE_LIMIT_MS, or screenSettleLimit when that is unset or not
+// a whole number above 0. A screen that never stops changing costs all of it
+// before every action, and a shorter limit gives up sooner; on a screen that
+// does come to rest later than the limit, the action goes out while it moves.
+func settleLimit() time.Duration {
+	if ms, err := strconv.Atoi(os.Getenv("MAESTRO_WDA_SETTLE_LIMIT_MS")); err == nil && ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return screenSettleLimit
+}
+
 // screenHeldStill waits for two identical screenshots, Maestro's 3 s at most
-// (IOSDriver.kt:692), and reports whether they came.
+// (IOSDriver.kt:692) unless settleLimit is set to something else, and reports
+// whether they came.
 func (d *Driver) screenHeldStill() bool {
-	_, still, _ := d.waitForStillScreen(screenSettleLimit)
+	_, still, _ := d.waitForStillScreen(settleLimit())
 	return still
 }
 
