@@ -31,6 +31,9 @@ import (
 // the install falls back to the zip conduit, and after two failures in a row
 // the rest of the run does not stage: a copy that stalls holds its install up
 // for as long as Timeout.
+//
+// Only a driver that calls AllowStaging gets them. Under the DeviceLab agent
+// the app opened right after a staged install never starts.
 const stagedEnv = "MAESTRO_RUNNER_IOS_STAGED_INSTALL"
 
 const (
@@ -49,16 +52,18 @@ type stagedCopy struct {
 	appPath string
 	stamp   string // the .ipa's size and modification time when the copy began
 	remote  string
+	stop    chan struct{} // closed when nobody wants the copy any more
 	done    chan struct{} // closed when the copy has ended
 	err     error         // set before done is closed
 }
 
 var (
-	stagedMu     sync.Mutex
-	stagedCopies = map[string]*stagedCopy{} // by UDID
-	stagedSwept  = map[string]bool{}
-	stagedFails  = map[string]int{} // failures in a row, by UDID
-	stagedSerial int
+	stagedMu      sync.Mutex
+	stagedAllowed = map[string]bool{} // by UDID, as the maps below
+	stagedCopies  = map[string]*stagedCopy{}
+	stagedSwept   = map[string]bool{}
+	stagedFails   = map[string]int{} // failures in a row
+	stagedSerial  int
 )
 
 // Variables so tests can replace them.
@@ -67,10 +72,34 @@ var (
 	stageRemove  = removeWithAFC
 	stageSweep   = sweepWithAFC
 	stageInstall = installFromStaging
+	// releaseTimeout bounds ReleaseStaged, which a run waits for as it ends or
+	// is interrupted.
+	releaseTimeout = 10 * time.Second
 )
 
-func stagedWanted(appPath string) bool {
-	return os.Getenv(stagedEnv) != "" && strings.EqualFold(filepath.Ext(appPath), ".ipa")
+// AllowStaging lets installs on the device be staged, when the switch asks for
+// it, until ReleaseStaged.
+func AllowStaging(udid string) {
+	stagedMu.Lock()
+	defer stagedMu.Unlock()
+	stagedAllowed[udid] = true
+}
+
+func stagingAllowed(udid string) bool {
+	stagedMu.Lock()
+	defer stagedMu.Unlock()
+	return stagedAllowed[udid]
+}
+
+func stagedWanted(udid, appPath string) bool {
+	if os.Getenv(stagedEnv) == "" || !strings.EqualFold(filepath.Ext(appPath), ".ipa") {
+		return false
+	}
+	if !stagingAllowed(udid) {
+		logger.Info("%s is set, but this driver does not stage installs", stagedEnv)
+		return false
+	}
+	return true
 }
 
 func fileStamp(appPath string) (string, error) {
@@ -90,6 +119,7 @@ func startCopy(udid, appPath, stamp string) *stagedCopy {
 		appPath: appPath,
 		stamp:   stamp,
 		remote:  path.Join(stagingDir, fmt.Sprintf("%s%d-%d.ipa", stagingPrefix, os.Getpid(), stagedSerial)),
+		stop:    make(chan struct{}),
 		done:    make(chan struct{}),
 	}
 	stagedCopies[udid] = c
@@ -100,11 +130,11 @@ func startCopy(udid, appPath, stamp string) *stagedCopy {
 		defer close(c.done)
 		if sweep {
 			// Copies an earlier, killed run left behind.
-			if err := stageSweep(udid); err != nil {
+			if err := stageSweep(udid, c.stop); err != nil {
 				logger.Debug("staged install: sweep of old copies: %v", err)
 			}
 		}
-		c.err = stagePush(udid, c.appPath, c.remote)
+		c.err = stagePush(udid, c.appPath, c.remote, c.stop)
 	}()
 	return c
 }
@@ -130,7 +160,9 @@ func takeCopy(udid, appPath, stamp string) *stagedCopy {
 	return c
 }
 
+// discard ends a copy the caller owns, on its way or not, and removes it.
 func discard(udid string, c *stagedCopy) {
+	close(c.stop)
 	<-c.done
 	if err := stageRemove(udid, c.remote); err != nil {
 		logger.Debug("staged install: remove %s: %v", c.remote, err)
@@ -153,23 +185,39 @@ func installStaged(udid, appPath string) error {
 		_ = stageRemove(udid, c.remote)
 		return fmt.Errorf("install from %s: %w", c.remote, err)
 	}
-	startCopy(udid, appPath, stamp)
+	if stagingAllowed(udid) { // not once the run has let go of the device
+		startCopy(udid, appPath, stamp)
+	}
 	return nil
 }
 
-// ReleaseStaged removes the copy waiting on the device for an install that will
-// not come. A run calls it once, when it is done with the device.
+// ReleaseStaged ends what AllowStaging began: it stops a copy still on its way
+// and removes the one waiting for an install that will not come. It gives up
+// after releaseTimeout, and the next staged run removes what is left.
 func ReleaseStaged(udid string) {
 	stagedMu.Lock()
 	c := stagedCopies[udid]
 	delete(stagedCopies, udid)
+	delete(stagedAllowed, udid)
 	stagedMu.Unlock()
-	if c != nil {
+	if c == nil {
+		return
+	}
+	gone := make(chan struct{})
+	go func() {
+		defer close(gone)
 		discard(udid, c)
+	}()
+	select {
+	case <-gone:
+	case <-time.After(releaseTimeout):
+		logger.Warn("staged install: %s was not removed from the device within %v", c.remote, releaseTimeout)
 	}
 }
 
-func withAFC(udid string, call func(c *afc.Client) error) error {
+// withAFC runs call on a connection to the device's file service, under
+// withTimeout. Closing stop closes the connection, which ends call.
+func withAFC(udid string, stop <-chan struct{}, call func(c *afc.Client) error) error {
 	entry, err := goios.GetDevice(udid)
 	if err != nil {
 		return fmt.Errorf("device %s not found: %w", udid, err)
@@ -178,11 +226,23 @@ func withAFC(udid string, call func(c *afc.Client) error) error {
 	if err != nil {
 		return fmt.Errorf("connect to the file service: %w", err)
 	}
-	return runClosing(func() error { return call(c) }, func() { _ = c.Close() })
+	var once sync.Once
+	closeOnce := func() { once.Do(func() { _ = c.Close() }) }
+	defer closeOnce()
+	ended := make(chan struct{})
+	defer close(ended)
+	go func() {
+		select {
+		case <-stop:
+			closeOnce()
+		case <-ended:
+		}
+	}()
+	return withTimeout(func() error { return call(c) }, closeOnce)
 }
 
-func pushWithAFC(udid, appPath, remote string) error {
-	return withAFC(udid, func(c *afc.Client) error {
+func pushWithAFC(udid, appPath, remote string, stop <-chan struct{}) error {
+	return withAFC(udid, stop, func(c *afc.Client) error {
 		src, err := os.Open(appPath)
 		if err != nil {
 			return err
@@ -214,11 +274,11 @@ func pushWithAFC(udid, appPath, remote string) error {
 }
 
 func removeWithAFC(udid, remote string) error {
-	return withAFC(udid, func(c *afc.Client) error { return c.Remove(remote) })
+	return withAFC(udid, nil, func(c *afc.Client) error { return c.Remove(remote) })
 }
 
-func sweepWithAFC(udid string) error {
-	return withAFC(udid, func(c *afc.Client) error {
+func sweepWithAFC(udid string, stop <-chan struct{}) error {
+	return withAFC(udid, stop, func(c *afc.Client) error {
 		names, err := c.List(stagingDir)
 		if err != nil {
 			return err
@@ -306,7 +366,7 @@ func countStaged(udid string, err error) (givenUp bool) {
 // stagedOrZipconduit is the go-ios install: staged when asked for, and the zip
 // conduit otherwise or when staging fails.
 func stagedOrZipconduit(udid, appPath string) error {
-	if stagedWanted(appPath) && !stagedGivenUp(udid) {
+	if stagedWanted(udid, appPath) && !stagedGivenUp(udid) {
 		start := time.Now()
 		err := installStaged(udid, appPath)
 		givenUp := countStaged(udid, err)
