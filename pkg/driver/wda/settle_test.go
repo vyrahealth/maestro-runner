@@ -94,6 +94,7 @@ var tapByID = &flow.TapOnStep{Selector: flow.Selector{ID: "go"}}
 
 func shortenScreenSettle(t *testing.T, ms int) {
 	t.Helper()
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "") // it wins over screenSettleLimit
 	orig := screenSettleLimit
 	screenSettleLimit = time.Duration(ms) * time.Millisecond
 	t.Cleanup(func() { screenSettleLimit = orig })
@@ -360,8 +361,8 @@ func TestSettleLimitOnAScreenThatNeverStops(t *testing.T) {
 // the swipe and the tap changes nothing, and the tap after that one is back on
 // the limit.
 func TestSettleLimitLeavesASwipeItsFullWait(t *testing.T) {
-	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
 	shortenScreenSettle(t, 800)
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
 	check := &flow.AssertVisibleStep{Selector: flow.Selector{ID: "go"}}
 	for _, settle := range []string{"", "1"} {
 		t.Setenv("MAESTRO_WDA_SETTLE", settle)
