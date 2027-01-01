@@ -29,8 +29,14 @@ func settleOn() bool {
 // a whole number above 0. A screen that never stops changing costs all of it
 // before every action, and a shorter limit gives up sooner; on a screen that
 // does come to rest later than the limit, the action goes out while it moves.
-func settleLimit() time.Duration {
+// After the flow's own swipe or scroll it is never less than
+// screenSettleLimit: what was swiped runs on after the finger lifts, and a
+// picker wheel takes about 2 s to come to rest and has no new value until then.
+func (d *Driver) settleLimit() time.Duration {
 	if ms, err := strconv.Atoi(os.Getenv("MAESTRO_WDA_SETTLE_LIMIT_MS")); err == nil && ms > 0 {
+		if d.swiped {
+			return max(time.Duration(ms)*time.Millisecond, screenSettleLimit)
+		}
 		return time.Duration(ms) * time.Millisecond
 	}
 	return screenSettleLimit
@@ -40,7 +46,7 @@ func settleLimit() time.Duration {
 // (IOSDriver.kt:692) unless settleLimit is set to something else, and reports
 // whether they came.
 func (d *Driver) screenHeldStill() bool {
-	_, still, _ := d.waitForStillScreen(settleLimit())
+	_, still, _ := d.waitForStillScreen(d.settleLimit())
 	return still
 }
 

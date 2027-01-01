@@ -309,7 +309,7 @@ func TestSettleLimit(t *testing.T) {
 		{"1s", 3 * time.Second},
 	} {
 		t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", tc.env)
-		if got := settleLimit(); got != tc.want {
+		if got := (&Driver{}).settleLimit(); got != tc.want {
 			t.Errorf("limit for %q = %v, want %v", tc.env, got, tc.want)
 		}
 	}
@@ -350,6 +350,40 @@ func TestSettleLimitOnAScreenThatNeverStops(t *testing.T) {
 		}
 		if got := f.steps(); !strings.Contains(got, "screenshot,screenshot") {
 			t.Errorf("MAESTRO_WDA_SETTLE=%q: no settle in %s", settle, got)
+		}
+	}
+}
+
+// What the flow's own swipe or scroll set going keeps the full 3 s, whatever
+// the limit: a picker wheel takes about 2 s to come to rest and has no new
+// value until then, so a tap on Done at 1 s saved the old one. A check between
+// the swipe and the tap changes nothing, and the tap after that one is back on
+// the limit.
+func TestSettleLimitLeavesASwipeItsFullWait(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
+	shortenScreenSettle(t, 800)
+	check := &flow.AssertVisibleStep{Selector: flow.Selector{ID: "go"}}
+	for _, settle := range []string{"", "1"} {
+		t.Setenv("MAESTRO_WDA_SETTLE", settle)
+		for _, move := range []flow.Step{&flow.SwipeStep{Direction: "UP"}, &flow.ScrollStep{Direction: "DOWN"}} {
+			f := &screenWDA{moving: true}
+			d := createTestDriver(f.start(t))
+			run := func(steps ...flow.Step) time.Duration {
+				t.Helper()
+				start := time.Now()
+				for _, s := range steps {
+					if res := d.Execute(s); !res.Success {
+						t.Fatalf("MAESTRO_WDA_SETTLE=%q: %s failed: %s", settle, s.Type(), res.Message)
+					}
+				}
+				return time.Since(start)
+			}
+			if took := run(move, check, tapByID); took < screenSettleLimit {
+				t.Errorf("MAESTRO_WDA_SETTLE=%q: the tap after %T went out after %v, before the full wait", settle, move, took)
+			}
+			if took := run(tapByID); took >= screenSettleLimit {
+				t.Errorf("MAESTRO_WDA_SETTLE=%q: the next tap took %v, want the 50 ms limit again", settle, took)
+			}
 		}
 	}
 }
