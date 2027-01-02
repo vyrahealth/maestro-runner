@@ -32,9 +32,11 @@ func settleOn() bool {
 // After the flow's own swipe or scroll it is never less than
 // screenSettleLimit: what was swiped runs on after the finger lifts, and a
 // picker wheel takes about 2 s to come to rest and has no new value until then.
+// Nor after typed text: at 1 s, 7 of 51 taps that followed typing went out
+// before the screen was still, and at 3 s none did.
 func (d *Driver) settleLimit() time.Duration {
 	if ms, err := strconv.Atoi(os.Getenv("MAESTRO_WDA_SETTLE_LIMIT_MS")); err == nil && ms > 0 {
-		if d.swiped {
+		if d.slowToRest {
 			return max(time.Duration(ms)*time.Millisecond, screenSettleLimit)
 		}
 		return time.Duration(ms) * time.Millisecond

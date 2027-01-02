@@ -3,6 +3,7 @@ package wda
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,7 +45,13 @@ func (f *screenWDA) start(t *testing.T) *httptest.Server {
 			}
 			jsonResponse(w, map[string]interface{}{"value": base64.StdEncoding.EncodeToString([]byte(frame))})
 		case strings.HasSuffix(p, "/elements"):
-			jsonResponse(w, map[string]interface{}{"value": []map[string]interface{}{{"ELEMENT": "el1"}}})
+			id := "el1"
+			if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "XCUIElementTypeKeyboard") {
+				id = "keyboard"
+			}
+			jsonResponse(w, map[string]interface{}{"value": []map[string]interface{}{{"ELEMENT": id}}})
+		case strings.HasSuffix(p, "/element/keyboard/rect"):
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"x": 0, "y": 600, "width": 390, "height": 244}})
 		case strings.HasSuffix(p, "/element/el1/rect"):
 			f.log = append(f.log, "rect")
 			x := 100
@@ -357,16 +364,16 @@ func TestSettleLimitOnAScreenThatNeverStops(t *testing.T) {
 
 // What the flow's own swipe or scroll set going keeps the full 3 s, whatever
 // the limit: a picker wheel takes about 2 s to come to rest and has no new
-// value until then, so a tap on Done at 1 s saved the old one. A check between
-// the swipe and the tap changes nothing, and the tap after that one is back on
-// the limit.
-func TestSettleLimitLeavesASwipeItsFullWait(t *testing.T) {
+// value until then, so a tap on Done at 1 s saved the old one. So does typed
+// text, whose keyboard may still be moving. A check between the step and the
+// tap changes nothing, and the tap after that one is back on the limit.
+func TestSettleLimitLeavesSwipesAndTypingTheirFullWait(t *testing.T) {
 	shortenScreenSettle(t, 800)
 	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
 	check := &flow.AssertVisibleStep{Selector: flow.Selector{ID: "go"}}
 	for _, settle := range []string{"", "1"} {
 		t.Setenv("MAESTRO_WDA_SETTLE", settle)
-		for _, move := range []flow.Step{&flow.SwipeStep{Direction: "UP"}, &flow.ScrollStep{Direction: "DOWN"}} {
+		for _, move := range []flow.Step{&flow.SwipeStep{Direction: "UP"}, &flow.ScrollStep{Direction: "DOWN"}, &flow.InputTextStep{Text: "apple"}} {
 			f := &screenWDA{moving: true}
 			d := createTestDriver(f.start(t))
 			run := func(steps ...flow.Step) time.Duration {
