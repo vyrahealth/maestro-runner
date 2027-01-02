@@ -81,6 +81,10 @@ type Driver struct {
 	// scroll), so the next action waits for it to settle first
 	screenMayMove bool
 
+	// The last step that touched the screen was the flow's own swipe or scroll,
+	// or typed text, so the settles after it keep the full 3 s (settleLimit)
+	slowToRest bool
+
 	// settleOff is set by a wait-for-idle timeout of 0: actions no longer
 	// wait for the screen to settle first (#212).
 	settleOff bool
@@ -321,6 +325,11 @@ func (d *Driver) Execute(step flow.Step) *core.CommandResult {
 	}
 	d.alertLookup = alertLookupFor(step)
 	d.settleBefore(step)
+	// Kept like screenMayMove, but only from here on: the settles above still
+	// belong to the step before.
+	if movesScreen(step) || actsOnScreen(step) {
+		d.slowToRest = slowToRest(step)
+	}
 
 	var result *core.CommandResult
 	switch s := step.(type) {
@@ -476,8 +485,22 @@ func movesScreen(step flow.Step) bool {
 	return false
 }
 
+// slowToRest reports whether the screen can take more than a second to come to
+// rest after a step: a swipe or a scroll the flow makes itself, and typed
+// text, after which the keyboard and what rides on it may still be moving.
+// scrollUntilVisible is not one: it settles after each of its own scrolls.
+func slowToRest(step flow.Step) bool {
+	switch step.(type) {
+	case *flow.SwipeStep, *flow.ScrollStep, *flow.InputTextStep:
+		return true
+	}
+	return false
+}
+
 // screenSettleLimit caps a settle, as Maestro's iOS driver caps its own at 3s:
 // a screen that never stops changing (a video, a spinner) costs this, no more.
+// MAESTRO_WDA_SETTLE_LIMIT_MS shortens it, except after a swipe or typed text
+// (settleLimit).
 var screenSettleLimit = 3 * time.Second
 
 // settleScreen waits until two screenshots taken back to back are identical,
@@ -486,7 +509,7 @@ var screenSettleLimit = 3 * time.Second
 // returns the last screenshot's hash (empty when none could be taken), which
 // callers can compare to tell whether the screen moved at all.
 func (d *Driver) settleScreen() string {
-	return d.settleScreenWithin(screenSettleLimit)
+	return d.settleScreenWithin(d.settleLimit())
 }
 
 // settleScreenWithin is settleScreen with its own cap.
@@ -510,8 +533,11 @@ func (d *Driver) waitForStillScreen(limit time.Duration) (hash string, still boo
 		if cur == hash {
 			return cur, true, nil
 		}
+		// The first screenshot has nothing to be compared with, so a limit
+		// shorter than one screenshot takes still gets a second.
+		compared := hash != ""
 		hash = cur
-		if time.Since(start) >= limit {
+		if compared && time.Since(start) >= limit {
 			logger.Debug("[wda] screen still changing after %v — continuing", limit)
 			return cur, false, nil
 		}

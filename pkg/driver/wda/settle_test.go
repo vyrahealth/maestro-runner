@@ -3,6 +3,7 @@ package wda
 import (
 	"encoding/base64"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -44,7 +45,13 @@ func (f *screenWDA) start(t *testing.T) *httptest.Server {
 			}
 			jsonResponse(w, map[string]interface{}{"value": base64.StdEncoding.EncodeToString([]byte(frame))})
 		case strings.HasSuffix(p, "/elements"):
-			jsonResponse(w, map[string]interface{}{"value": []map[string]interface{}{{"ELEMENT": "el1"}}})
+			id := "el1"
+			if body, _ := io.ReadAll(r.Body); strings.Contains(string(body), "XCUIElementTypeKeyboard") {
+				id = "keyboard"
+			}
+			jsonResponse(w, map[string]interface{}{"value": []map[string]interface{}{{"ELEMENT": id}}})
+		case strings.HasSuffix(p, "/element/keyboard/rect"):
+			jsonResponse(w, map[string]interface{}{"value": map[string]interface{}{"x": 0, "y": 600, "width": 390, "height": 244}})
 		case strings.HasSuffix(p, "/element/el1/rect"):
 			f.log = append(f.log, "rect")
 			x := 100
@@ -94,6 +101,7 @@ var tapByID = &flow.TapOnStep{Selector: flow.Selector{ID: "go"}}
 
 func shortenScreenSettle(t *testing.T, ms int) {
 	t.Helper()
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "") // it wins over screenSettleLimit
 	orig := screenSettleLimit
 	screenSettleLimit = time.Duration(ms) * time.Millisecond
 	t.Cleanup(func() { screenSettleLimit = orig })
@@ -291,5 +299,99 @@ func TestRecentScrollOutlivesAnOptionalTapThatFoundNothing(t *testing.T) {
 	d.settleAfter(&flow.TapOnStep{Selector: flow.Selector{Text: "Item"}}, core.SuccessResult("Tapped element", &core.ElementInfo{}))
 	if d.recentScroll {
 		t.Error("a tap that happened uses it up")
+	}
+}
+
+// MAESTRO_WDA_SETTLE_LIMIT_MS replaces the 3 s limit; anything that is not a
+// whole number above 0 leaves it.
+func TestSettleLimit(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		want time.Duration
+	}{
+		{"", 3 * time.Second},
+		{"1000", time.Second},
+		{"4500", 4500 * time.Millisecond},
+		{"0", 3 * time.Second},
+		{"-1", 3 * time.Second},
+		{"1s", 3 * time.Second},
+	} {
+		t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", tc.env)
+		if got := (&Driver{}).settleLimit(); got != tc.want {
+			t.Errorf("limit for %q = %v, want %v", tc.env, got, tc.want)
+		}
+	}
+}
+
+// A limit shorter than one screenshot still compares two: a still screen is
+// reported as still, and the settle does not turn itself off.
+func TestSettleComparesTwoScreenshotsWhateverTheLimit(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "1")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(20 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		jsonResponse(w, map[string]interface{}{"value": base64.StdEncoding.EncodeToString([]byte("still"))})
+	}))
+	t.Cleanup(server.Close)
+	if !createTestDriver(server).screenHeldStill() {
+		t.Error("a still screen was not seen as still")
+	}
+}
+
+// The limit holds for the settle before an action and for the ones
+// MAESTRO_WDA_SETTLE adds: neither waits out the 3 s on a screen that never
+// stops changing.
+func TestSettleLimitOnAScreenThatNeverStops(t *testing.T) {
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
+	for _, settle := range []string{"", "1"} {
+		t.Setenv("MAESTRO_WDA_SETTLE", settle)
+		f := &screenWDA{moving: true}
+		d := createTestDriver(f.start(t))
+		start := time.Now()
+		for range 2 { // the second tap settles first, as the first moved the screen
+			if res := d.Execute(tapByID); !res.Success {
+				t.Fatalf("MAESTRO_WDA_SETTLE=%q: tap failed: %s", settle, res.Message)
+			}
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("MAESTRO_WDA_SETTLE=%q: two taps took %v with a 50 ms limit", settle, took)
+		}
+		if got := f.steps(); !strings.Contains(got, "screenshot,screenshot") {
+			t.Errorf("MAESTRO_WDA_SETTLE=%q: no settle in %s", settle, got)
+		}
+	}
+}
+
+// What the flow's own swipe or scroll set going keeps the full 3 s, whatever
+// the limit: a picker wheel takes about 2 s to come to rest and has no new
+// value until then, so a tap on Done at 1 s saved the old one. So does typed
+// text, whose keyboard may still be moving. A check between the step and the
+// tap changes nothing, and the tap after that one is back on the limit.
+func TestSettleLimitLeavesSwipesAndTypingTheirFullWait(t *testing.T) {
+	shortenScreenSettle(t, 800)
+	t.Setenv("MAESTRO_WDA_SETTLE_LIMIT_MS", "50")
+	check := &flow.AssertVisibleStep{Selector: flow.Selector{ID: "go"}}
+	for _, settle := range []string{"", "1"} {
+		t.Setenv("MAESTRO_WDA_SETTLE", settle)
+		for _, move := range []flow.Step{&flow.SwipeStep{Direction: "UP"}, &flow.ScrollStep{Direction: "DOWN"}, &flow.InputTextStep{Text: "apple"}} {
+			f := &screenWDA{moving: true}
+			d := createTestDriver(f.start(t))
+			run := func(steps ...flow.Step) time.Duration {
+				t.Helper()
+				start := time.Now()
+				for _, s := range steps {
+					if res := d.Execute(s); !res.Success {
+						t.Fatalf("MAESTRO_WDA_SETTLE=%q: %s failed: %s", settle, s.Type(), res.Message)
+					}
+				}
+				return time.Since(start)
+			}
+			if took := run(move, check, tapByID); took < screenSettleLimit {
+				t.Errorf("MAESTRO_WDA_SETTLE=%q: the tap after %T went out after %v, before the full wait", settle, move, took)
+			}
+			if took := run(tapByID); took >= screenSettleLimit {
+				t.Errorf("MAESTRO_WDA_SETTLE=%q: the next tap took %v, want the 50 ms limit again", settle, took)
+			}
+		}
 	}
 }
